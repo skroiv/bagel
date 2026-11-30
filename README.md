@@ -42,3 +42,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -test  # build and run the 
 ## Data
 
 Settings and playlists are stored in `%APPDATA%\Bagel` (`settings.txt` and `playlists.txt`, plain UTF-8 text). Bagel never modifies your music files.
+
+## License
+
+[MIT](LICENSE)
