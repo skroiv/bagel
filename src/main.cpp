@@ -33,7 +33,6 @@
 #include <string_view>
 #include <algorithm>
 #include <atomic>
-#include <unordered_map>
 #include <stdint.h>
 // GDI+ (a system DLL) for the anti-aliased, rounded transport and speaker icons. Its headers expect
 // min/max, which NOMINMAX hides.
@@ -42,13 +41,149 @@ namespace Gdiplus { using std::min; using std::max; }
 #include <stdio.h>
 #include <math.h>
 
-// libc++'s prebuilt string/new code can throw, which links libc++abi, whose default terminate handler
-// demangles the exception type for its abort message. This stub keeps the ~130 KB demangler out of
-// the exe; Bagel never throws, and an abort message (never seen in a GUI app) would just be mangled.
+// ---- keeping libc++'s prebuilt library code out (about half the exe) ----
+// COFF linkers only drop unused COMDAT sections, so a prebuilt libc++ object that gets linked keeps
+// every mingw object it names, whole: string.cpp.obj alone kept ~45 KB of printf/strtod, and anything
+// that can throw (string, operator new, unordered_map's hash.cpp, thread-safe statics' cxa_guard)
+// links libc++abi's exception/unwind support. So nothing here may link those objects:
+// - std::string / std::wstring are instantiated in this file (built with -fno-exceptions, where an
+//   impossible length error aborts) instead of linking string.cpp.obj; numbers go through Num, not
+//   std::to_wstring (also string.cpp.obj).
+// - operator new/delete and libc++'s abort hook are replaced (both are standard replacement points).
+// - no unordered_map (hash.cpp throws): HashIndex below.
+// - build.ps1 passes -fno-threadsafe-statics: no function-local static with a dynamic initializer may
+//   be first reached from two threads at once. There are none; put such state at file scope instead.
+// build.ps1 fails the build if any libc++ library object still gets linked (its "size guard").
+template class std::basic_string<wchar_t>;
+template class std::basic_string<char>;
+namespace std { inline namespace __1 {
+[[noreturn]] void __libcpp_verbose_abort(const char*, ...) noexcept { abort(); }
+} }
+void* operator new(size_t n) {
+    void* p = malloc(n ? n : 1);
+    if (!p) abort();   // out of memory: the library version would throw bad_alloc and end up here too
+    return p;
+}
+void* operator new[](size_t n) { return operator new(n); }
+void* operator new(size_t n, const std::nothrow_t&) noexcept { return malloc(n ? n : 1); }
+void* operator new[](size_t n, const std::nothrow_t&) noexcept { return malloc(n ? n : 1); }
+void operator delete(void* p) noexcept { free(p); }
+void operator delete[](void* p) noexcept { free(p); }
+void operator delete(void* p, size_t) noexcept { free(p); }
+void operator delete[](void* p, size_t) noexcept { free(p); }
+// If something does link libc++abi again, this keeps its ~130 KB demangler (used only for an abort
+// message nobody sees in a GUI app) out.
 extern "C" char* __cxa_demangle(const char*, char*, size_t*, int* status) {
     if (status) *status = -2;
     return nullptr;
 }
+static std::wstring Num(long long v) {   // std::to_wstring would link string.cpp.obj (see above)
+    wchar_t b[24];
+    swprintf(b, 24, L"%lld", v);
+    return b;
+}
+
+// ---- sorting: every list is sorted as uint32 ids by SortIds ----
+// One stable merge sort, not a std::sort / std::stable_sort per comparator (each stamped out ~1.5-2.5 KB).
+// It also makes fewer comparisons than std::sort, which is what counts with StrCmpLogicalW: 100k paths
+// sort in ~365 ms against std::sort's ~425. `cmp` returns <0 / 0 / >0; equal ids keep their order.
+typedef int (*IdCmp)(void* ctx, uint32_t a, uint32_t b);
+static void MergeSortIds(uint32_t* v, uint32_t* tmp, size_t n, IdCmp cmp, void* ctx) {
+    if (n <= 12) {   // short runs: insertion sort
+        for (size_t i = 1; i < n; i++) {
+            uint32_t x = v[i];
+            size_t j = i;
+            for (; j > 0 && cmp(ctx, v[j - 1], x) > 0; j--) v[j] = v[j - 1];
+            v[j] = x;
+        }
+        return;
+    }
+    size_t h = n / 2;
+    MergeSortIds(v, tmp, h, cmp, ctx);
+    MergeSortIds(v + h, tmp, n - h, cmp, ctx);
+    if (cmp(ctx, v[h - 1], v[h]) <= 0) return;   // halves already in order (common for re-sorts)
+    memcpy(tmp, v, h * sizeof(uint32_t));
+    size_t i = 0, j = h, k = 0;
+    while (i < h && j < n) v[k++] = cmp(ctx, v[j], tmp[i]) < 0 ? v[j++] : tmp[i++];
+    while (i < h) v[k++] = tmp[i++];
+}
+template <class Cmp> static void SortIds(uint32_t* v, size_t n, Cmp cmp) {
+    std::vector<uint32_t> tmp(n / 2 + 1);
+    MergeSortIds(v, tmp.data(), n, [](void* c, uint32_t a, uint32_t b) { return (*(Cmp*)c)(a, b); }, &cmp);
+}
+template <class Cmp> static void SortIds(std::vector<uint32_t>& v, Cmp cmp) { SortIds(v.data(), v.size(), cmp); }
+static std::vector<uint32_t> Iota(size_t n) {   // 0, 1, ... n-1
+    std::vector<uint32_t> v(n);
+    for (uint32_t i = 0; i < n; i++) v[i] = i;
+    return v;
+}
+static int Cmp3(uint32_t a, uint32_t b) { return a < b ? -1 : a > b ? 1 : 0; }
+// Reorders v in place so that v[i] becomes the old v[order[i]] (order from SortIds; it is used up).
+template <class T> static void Permute(std::vector<T>& v, std::vector<uint32_t>& order) {
+    for (uint32_t i = 0; i < order.size(); i++) {
+        if (order[i] == i) continue;
+        T first = std::move(v[i]);   // walk the cycle through i, pulling each element into place
+        uint32_t j = i;
+        while (order[j] != i) {
+            uint32_t next = order[j];
+            v[j] = std::move(v[next]);
+            order[j] = j;
+            j = next;
+        }
+        v[j] = std::move(first);
+        order[j] = j;
+    }
+}
+
+// ---- HashIndex: the hash table behind every lookup (album keys, tag strings, covers) ----
+// Open addressing over uint32 ids (linear probing, at most half full); the caller hashes and compares,
+// and keeps the items. An unordered_map would link libc++'s prebuilt hash.cpp (see above).
+struct HashIndex {
+    static constexpr uint32_t kEmpty = UINT32_MAX;
+    std::vector<uint32_t> slots;
+    uint32_t used = 0;
+    // The slot for the item with hash `h` that `is(id)` recognizes: its id, or kEmpty if it isn't there
+    // (to add it, store its id in that slot, then call Added).
+    template <class Is> uint32_t& Find(uint32_t h, Is is) {
+        if (slots.empty()) slots.assign(64, kEmpty);
+        uint32_t mask = (uint32_t)slots.size() - 1, i = h & mask;
+        while (slots[i] != kEmpty && !is(slots[i])) i = (i + 1) & mask;
+        return slots[i];
+    }
+    template <class HashOf> void Added(HashOf hashOf) {   // hashOf(id) = that item's hash
+        if (++used * 2 <= slots.size()) return;
+        std::vector<uint32_t> old;
+        old.swap(slots);
+        slots.assign(old.size() * 2, kEmpty);
+        uint32_t mask = (uint32_t)slots.size() - 1;
+        for (uint32_t id : old) {
+            if (id == kEmpty) continue;
+            uint32_t i = hashOf(id) & mask;
+            while (slots[i] != kEmpty) i = (i + 1) & mask;
+            slots[i] = id;
+        }
+    }
+    template <class HashOf> void Erase(uint32_t& slot, HashOf hashOf) {   // `slot` from Find
+        uint32_t mask = (uint32_t)slots.size() - 1, i = (uint32_t)(&slot - slots.data()), j = i;
+        for (;;) {   // pull later entries of the probe run back over the gap
+            j = (j + 1) & mask;
+            if (slots[j] == kEmpty) break;
+            uint32_t k = hashOf(slots[j]) & mask;   // its home slot; it may move back only past it
+            if (i <= j ? (i < k && k <= j) : (i < k || k <= j)) continue;
+            slots[i] = slots[j];
+            i = j;
+        }
+        slots[i] = kEmpty;
+        used--;
+    }
+    void Clear() { slots.clear(); used = 0; }
+};
+static uint32_t HashText(const wchar_t* s, size_t n) {   // FNV-1a
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) h = (h ^ s[i]) * 16777619u;
+    return h;
+}
+static uint32_t HashId(uint32_t x) { x *= 0x9E3779B1u; return x ^ (x >> 15); }
 
 // ---------------------------------------------------------------------------
 // Constants / IDs
@@ -224,15 +359,19 @@ static bool IsAudioExt(const wchar_t* dot) {
 // library's string blocks. Scan thread only; the map is dropped when tag reading ends.
 struct Interner {
     Library* lib;
-    std::unordered_map<std::wstring_view, const wchar_t*> seen;
+    std::vector<std::wstring_view> strs;   // each distinct string, stored once in the library
+    HashIndex index;                       // over strs
     const wchar_t* Add(const wchar_t* s) {
         size_t n = wcslen(s);
         if (!n) return L"";
-        auto it = seen.find(std::wstring_view(s, n));
-        if (it != seen.end()) return it->second;
+        std::wstring_view v(s, n);
+        uint32_t& slot = index.Find(HashText(s, n), [&](uint32_t id) { return strs[id] == v; });
+        if (slot != HashIndex::kEmpty) return strs[slot].data();
         wchar_t* p = lib->AllocStr(n + 1);
         memcpy(p, s, (n + 1) * sizeof(wchar_t));
-        seen.emplace(std::wstring_view(p, n), p);
+        slot = (uint32_t)strs.size();
+        strs.push_back(std::wstring_view(p, n));
+        index.Added([&](uint32_t id) { return HashText(strs[id].data(), strs[id].size()); });
         return p;
     }
 };
@@ -372,9 +511,13 @@ static DWORD WINAPI ScanThread(void* param) {
     }
 
     const wchar_t* pool = lib->pool.data();
-    std::sort(lib->tracks.begin(), lib->tracks.end(), [pool](const Track& a, const Track& b) {
-        return StrCmpLogicalW(pool + a.path, pool + b.path) < 0;
-    });
+    {
+        std::vector<uint32_t> order = Iota(lib->tracks.size());
+        SortIds(order, [&](uint32_t a, uint32_t b) {
+            return StrCmpLogicalW(pool + lib->tracks[a].path, pool + lib->tracks[b].path);
+        });
+        Permute(lib->tracks, order);   // in place: no second copy of a big library's track list
+    }
     // drop duplicates (overlapping folders)
     auto end = std::unique(lib->tracks.begin(), lib->tracks.end(), [pool](const Track& a, const Track& b) {
         return _wcsicmp(pool + a.path, pool + b.path) == 0;
@@ -422,7 +565,27 @@ struct ThumbResult { uint32_t key; LONG gen; HBITMAP bmp; };
 static CRITICAL_SECTION g_thumbLock;
 static std::vector<ThumbReq> g_thumbQueue;
 static HANDLE g_thumbWake;
-static std::unordered_map<uint32_t, HBITMAP> g_thumbs;   // UI thread only; nullptr = pending or no art
+struct Thumb { uint32_t key; HBITMAP bmp; };   // bmp nullptr = pending or no art
+static std::vector<Thumb> g_thumbs;            // UI thread only, any order
+static HashIndex g_thumbIndex;                 // key -> index in g_thumbs
+static uint32_t& ThumbSlot(uint32_t key) {
+    return g_thumbIndex.Find(HashId(key), [key](uint32_t id) { return g_thumbs[id].key == key; });
+}
+static Thumb* FindThumb(uint32_t key) {
+    uint32_t id = ThumbSlot(key);
+    return id == HashIndex::kEmpty ? nullptr : &g_thumbs[id];
+}
+static void EraseThumb(uint32_t key) {
+    uint32_t& slot = ThumbSlot(key);
+    uint32_t id = slot;
+    if (id == HashIndex::kEmpty) return;
+    g_thumbIndex.Erase(slot, [](uint32_t i) { return HashId(g_thumbs[i].key); });
+    if (id + 1 != g_thumbs.size()) {   // the last entry fills the hole
+        g_thumbs[id] = g_thumbs.back();
+        ThumbSlot(g_thumbs[id].key) = id;
+    }
+    g_thumbs.pop_back();
+}
 static size_t g_thumbBytes = 0;                          // pixel memory held by g_thumbs
 
 static DWORD WINAPI ThumbThread(void*) {
@@ -460,9 +623,10 @@ static void ClearThumbs() {
     EnterCriticalSection(&g_thumbLock);
     g_thumbQueue.clear();
     LeaveCriticalSection(&g_thumbLock);
-    for (auto& kv : g_thumbs)
-        if (kv.second) DeleteObject(kv.second);
+    for (Thumb& t : g_thumbs)
+        if (t.bmp) DeleteObject(t.bmp);
     g_thumbs.clear();
+    g_thumbIndex.Clear();
     g_thumbBytes = 0;
 }
 
@@ -471,12 +635,14 @@ static void RequestThumb(uint32_t key) {
     // at 100% scaling, ~200 KB at 150%; a screenful stays far below the budget, so this can't thrash);
     // an LRU would be needed for huge visible churn
     if (g_thumbs.size() > 400 || g_thumbBytes > (32u << 20)) ClearThumbs();
-    g_thumbs.emplace(key, nullptr);
+    ThumbSlot(key) = (uint32_t)g_thumbs.size();   // only asked for keys it doesn't have
+    g_thumbs.push_back({ key, nullptr });
+    g_thumbIndex.Added([](uint32_t i) { return HashId(g_thumbs[i].key); });
     EnterCriticalSection(&g_thumbLock);
     g_thumbQueue.push_back({ key, g_libGen, (key & 1) ? CoverSize() : ThumbSize(), g_lib->Path(key >> 1) });
     if (g_thumbQueue.size() > 48) {   // rows scrolled away: forget them so they are asked for again later
         size_t drop = g_thumbQueue.size() - 48;
-        for (size_t k = 0; k < drop; k++) g_thumbs.erase(g_thumbQueue[k].key);
+        for (size_t k = 0; k < drop; k++) EraseThumb(g_thumbQueue[k].key);
         g_thumbQueue.erase(g_thumbQueue.begin(), g_thumbQueue.begin() + drop);
     }
     LeaveCriticalSection(&g_thumbLock);
@@ -625,7 +791,7 @@ static int FindOpenIndex(int kind, const std::wstring& key) {
 // Runs on the UI thread: when the grid opens, and as tag reading progresses.
 static void BuildAlbums() {
     g_albums.clear();
-    std::unordered_map<std::wstring, uint32_t> byKey;
+    HashIndex byKey;   // over g_albums
     uint32_t done = g_lib->meta ? g_lib->metaDone.load(std::memory_order_acquire) : 0;
     g_albumsAt = done;
     wchar_t folder[260];
@@ -638,16 +804,18 @@ static void BuildAlbums() {
         size_t keyLen = key.size();
         key += name;
         CharLowerBuffW(&key[keyLen], (DWORD)(key.size() - keyLen));
-        auto it = byKey.find(key);
-        if (it == byKey.end()) {
-            it = byKey.emplace(key, (uint32_t)g_albums.size()).first;
+        uint32_t& slot = byKey.Find(HashText(key.data(), key.size()), [&](uint32_t id) { return g_albums[id].key == key; });
+        uint32_t index = slot;
+        if (index == HashIndex::kEmpty) {
+            index = slot = (uint32_t)g_albums.size();
             Album a;
             a.key = key;
             a.name = name;
             a.artist = *m.albumArtist ? m.albumArtist : m.artist;
             g_albums.push_back(std::move(a));
+            byKey.Added([](uint32_t id) { return HashText(g_albums[id].key.data(), g_albums[id].key.size()); });
         }
-        Album& a = g_albums[it->second];
+        Album& a = g_albums[index];
         a.year = std::max(a.year, m.year);
         a.tracks.push_back(i);
     }
@@ -668,17 +836,22 @@ static void BuildAlbums() {
             a.artist = best->second * 2 >= (int)a.tracks.size() ? best->first : L"Various Artists";
         }
         // track-number order; untagged numbers go last, in file order
-        std::stable_sort(a.tracks.begin(), a.tracks.end(), [](uint32_t x, uint32_t y) {
+        SortIds(a.tracks, [](uint32_t x, uint32_t y) {
             uint16_t nx = g_lib->meta[x].trackNo, ny = g_lib->meta[y].trackNo;
-            return (nx ? nx : 0xFFFF) < (ny ? ny : 0xFFFF);
+            return Cmp3(nx ? nx : 0xFFFF, ny ? ny : 0xFFFF);
         });
     }
-    std::sort(g_albums.begin(), g_albums.end(), [](const Album& a, const Album& b) {
-        int c = StrCmpLogicalW(a.artist.c_str(), b.artist.c_str());
-        if (c) return c < 0;
-        if (a.year != b.year) return a.year < b.year;
-        return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
-    });
+    {   // by artist, year, name
+        std::vector<uint32_t> order = Iota(g_albums.size());
+        SortIds(order, [](uint32_t x, uint32_t y) {
+            const Album &a = g_albums[x], &b = g_albums[y];
+            int c = StrCmpLogicalW(a.artist.c_str(), b.artist.c_str());
+            if (!c) c = Cmp3(a.year, b.year);
+            if (!c) c = StrCmpLogicalW(a.name.c_str(), b.name.c_str());
+            return c;
+        });
+        Permute(g_albums, order);
+    }
     // albums are sorted by artist, so each artist is one consecutive run (names compared case-insensitively)
     g_artists.clear();
     for (uint32_t i = 0; i < g_albums.size(); i++) {
@@ -775,7 +948,7 @@ static void SortView() {
     }
     // shortcut: comparisons read the tags directly; very large libraries (100k+) may take a
     // noticeable moment per re-sort — precomputed sort keys would fix that
-    std::sort(g_view.begin(), g_view.end(), [](uint32_t a, uint32_t b) {
+    SortIds(g_view, [](uint32_t a, uint32_t b) {
         const Meta &ma = MetaOrEmpty(a), &mb = MetaOrEmpty(b);
         int c = 0;
         switch (g_sortKey) {
@@ -803,8 +976,8 @@ static void SortView() {
             break;
         }
         }
-        if (!c) c = a < b ? -1 : a > b ? 1 : 0;   // ties: folder order
-        return g_sortReverse ? c > 0 : c < 0;
+        if (!c) c = Cmp3(a, b);   // ties: folder order
+        return g_sortReverse ? -c : c;
     });
     g_viewSorted = false;
 }
@@ -833,10 +1006,10 @@ static void SortGridView() {
                     for (uint32_t al : g_artists[a].albums) added[a] = std::max(added[a], AlbumAdded(al));
             }
         }
-        std::stable_sort(first, g_gridView.end(), [&](uint32_t a, uint32_t b) {
-            if (key == ORDER_YEAR && tab == TAB_ALBUMS) return CmpNum(g_albums[a].year, g_albums[b].year) < 0;
-            if (key == ORDER_ADDED && !added.empty()) return added[a] > added[b];
-            return CmpText(name(a), name(b)) < 0;
+        SortIds(g_gridView.data() + (first - g_gridView.begin()), (size_t)(g_gridView.end() - first), [&](uint32_t a, uint32_t b) {
+            if (key == ORDER_YEAR && tab == TAB_ALBUMS) return CmpNum(g_albums[a].year, g_albums[b].year);
+            if (key == ORDER_ADDED && !added.empty()) return Cmp3(added[b], added[a]);
+            return CmpText(name(a), name(b));
         });
     }
     if (g_gridRev[tab]) std::reverse(first, g_gridView.end());
@@ -845,19 +1018,21 @@ static void SortGridView() {
 // Shuffle play: each row's place comes from a hash of its path and the seed, so rebuilds (search,
 // tags arriving, a rescan) keep the same order. A playlist's repeated song keeps its entries' order.
 static void ShuffleView() {
-    std::vector<std::pair<uint32_t, uint32_t>> key(g_view.size());   // (hash, old row)
+    std::vector<uint32_t> hash(g_view.size());
     for (size_t i = 0; i < g_view.size(); i++) {
         uint32_t h = g_shuffleSeed;
         for (const wchar_t* p = g_lib->Path(g_view[i]); *p; p++) h = (h ^ *p) * 16777619u;
         h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
-        key[i] = { h, (uint32_t)i };
+        hash[i] = h;
     }
-    std::sort(key.begin(), key.end());
+    std::vector<uint32_t> rows = Iota(g_view.size());   // by hash; equal hashes keep their order
+    SortIds(rows, [&](uint32_t a, uint32_t b) { return Cmp3(hash[a], hash[b]); });
     std::vector<uint32_t> view(g_view.size());
     std::vector<int> entry(g_viewEntry.size());
-    for (size_t i = 0; i < key.size(); i++) {
-        view[i] = g_view[key[i].second];
-        if (!entry.empty()) entry[i] = g_viewEntry[key[i].second];
+    for (size_t i = 0; i < rows.size(); i++) {
+        uint32_t row = rows[i];
+        view[i] = g_view[row];
+        if (!entry.empty()) entry[i] = g_viewEntry[row];
     }
     g_view.swap(view);
     g_viewEntry.swap(entry);
@@ -1112,8 +1287,9 @@ static bool PlayQueued(size_t i) {
 // ---- autoplay: once the list runs out, keep going with songs picked to follow it ----
 static const size_t kAutoCount = 20;  // picks kept ready (and shown in the queue)
 
+static uint32_t g_randState = (uint32_t)GetTickCount64() | 1;   // file scope: see -fno-threadsafe-statics
 static uint32_t AutoRand() {   // xorshift; quality doesn't matter here
-    static uint32_t s = (uint32_t)GetTickCount64() | 1;
+    uint32_t& s = g_randState;
     s ^= s << 13; s ^= s >> 17; s ^= s << 5;
     return s;
 }
@@ -1300,12 +1476,12 @@ static std::vector<std::wstring> ReadUtf8Lines(const std::wstring& path) {
 }
 
 static void SaveSettings() {
-    std::wstring s = L"volume=" + std::to_wstring(g_volume) + L"\n";
-    s += L"sort=" + std::to_wstring(g_sortKey) + L"\nreverse=" + (g_sortReverse ? L"1" : L"0") + L"\n";
+    std::wstring s = L"volume=" + Num(g_volume) + L"\n";
+    s += L"sort=" + Num(g_sortKey) + L"\nreverse=" + (g_sortReverse ? L"1" : L"0") + L"\n";
     s += L"gridsort=";
-    for (int t = 0; t < 3; t++) s += std::to_wstring(g_gridSort[t] * 2 + g_gridRev[t]) + (t < 2 ? L"," : L"\n");
+    for (int t = 0; t < 3; t++) s += Num(g_gridSort[t] * 2 + g_gridRev[t]) + (t < 2 ? L"," : L"\n");
     s += std::wstring(L"autoplay=") + (g_autoplay ? L"1" : L"0") + L"\n";
-    s += L"key=" + std::to_wstring(g_keyLocal) + L"\nglobalkey=" + std::to_wstring(g_keyGlobal) + L"\n";
+    s += L"key=" + Num(g_keyLocal) + L"\nglobalkey=" + Num(g_keyGlobal) + L"\n";
     for (auto& f : g_folders) s += L"folder=" + f + L"\n";
     WriteUtf8File(g_settingsPath, s);
 }
@@ -1792,9 +1968,9 @@ static LRESULT DrawTrackbar(NMCUSTOMDRAW* cd) {
 // Cover art (or a note placeholder) in `box`, with smooth rounded corners blended into `bg`.
 static void DrawCover(HDC dc, const RECT& box, uint32_t track, bool big, int radius, COLORREF bg) {
     uint32_t key = track * 2 + (big ? 1 : 0);
-    auto it = g_thumbs.find(key);
-    HBITMAP bmp = it != g_thumbs.end() ? it->second : nullptr;
-    if (it == g_thumbs.end()) RequestThumb(key);
+    Thumb* th = FindThumb(key);
+    HBITMAP bmp = th ? th->bmp : nullptr;
+    if (!th) RequestThumb(key);
 
     FillSolid(dc, box, kEditBg);
     int sz = box.right - box.left;
@@ -2471,7 +2647,7 @@ static void ShowQueueMenu() {
         items.back().editable = true;
     }
     if (g_queue.size() > shown)
-        items.push_back({ 0, L"and " + std::to_wstring(g_queue.size() - shown) + L" more", PI_HEADER });
+        items.push_back({ 0, L"and " + Num(g_queue.size() - shown) + L" more", PI_HEADER });
     if (!g_queue.empty()) items.push_back({ IDM_QUEUE_CLEAR, L"Clear queue" });
     if (!g_queue.empty() && autoRows) items.push_back({ 0, L"", PI_SEPARATOR });   // queued | autoplay
     std::vector<std::wstring> autoBefore = g_auto;   // the autoplay row ids index this
@@ -2549,7 +2725,7 @@ static void ShowMoreMenu() {
     else if (g_sleepMin) {
         ULONGLONG now = GetTickCount64();
         int left = g_sleepAt > now ? (int)((g_sleepAt - now + 59999) / 60000) : 0;
-        sleepLabel += L" · " + std::to_wstring(left) + L" min left";
+        sleepLabel += L" · " + Num(left) + L" min left";
     }
     std::vector<PopupItem> items = {
         { MORE_ARTIST, L"Artist", PI_ITEM, false, g_cur >= 0 && MetaOf((uint32_t)g_cur) != nullptr },
@@ -2559,7 +2735,7 @@ static void ShowMoreMenu() {
         { 0, sleepLabel, PI_DROPDOWN, g_sleepMin != 0 },
     };
     for (int m : kSleepChoices)
-        items.push_back({ MORE_SLEEP + m, m < 60 ? std::to_wstring(m) + L" minutes" : std::wstring(L"1 hour"),
+        items.push_back({ MORE_SLEEP + m, m < 60 ? Num(m) + L" minutes" : std::wstring(L"1 hour"),
                           PI_ITEM, g_sleepMin == m, true, true });
     items.push_back({ MORE_SLEEP_END, L"End of current track", PI_ITEM, g_sleepMin == kSleepEndOfTrack, true, true });
     items.push_back({ MORE_AUTOPLAY, L"Autoplay", PI_ITEM, g_autoplay });
@@ -2614,7 +2790,7 @@ static std::wstring KeyName(UINT vk) {
     bool ext = (vk >= VK_PRIOR && vk <= VK_DELETE) || vk == VK_DIVIDE || vk == VK_NUMLOCK;
     wchar_t buf[64];
     if (sc && GetKeyNameTextW((LONG)((sc << 16) | (ext ? 1u << 24 : 0)), buf, 64) > 0) return buf;
-    return L"Key " + std::to_wstring(vk);
+    return L"Key " + Num(vk);
 }
 
 // A popup that waits for one key: returns its virtual key, 0 for Backspace (no key), VK_ESCAPE to cancel
@@ -2833,7 +3009,7 @@ static void NewPlaylist(int32_t firstTrack) {
         bool taken = false;
         for (auto& p : g_playlists) taken |= _wcsicmp(p.name.c_str(), name.c_str()) == 0;
         if (!taken) break;
-        name = L"New playlist " + std::to_wstring(n);
+        name = L"New playlist " + Num(n);
     }
     g_playlists.push_back({ name, {} });
     if (firstTrack >= 0) g_playlists.back().paths.push_back(g_lib->Path(firstTrack));
@@ -3758,9 +3934,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_APP_THUMB: {
         ThumbResult* r = (ThumbResult*)lp;
-        auto it = g_thumbs.find(r->key);
-        if (r->gen == g_libGen && it != g_thumbs.end() && !it->second && r->bmp) {
-            it->second = r->bmp;
+        Thumb* th = FindThumb(r->key);
+        if (r->gen == g_libGen && th && !th->bmp && r->bmp) {
+            th->bmp = r->bmp;
             BITMAP bm;
             if (GetObjectW(r->bmp, sizeof(bm), &bm)) g_thumbBytes += (size_t)bm.bmWidthBytes * abs(bm.bmHeight);
             r->bmp = nullptr;
@@ -3827,6 +4003,97 @@ static int SelfTest() {
     check(ReorderQueue(q, 4, { 1, 0, 2 }, 3, 0, &play) == std::vector<std::wstring>{ L"b", L"c", L"d", L"e" } && play == -1);
     check(ReorderQueue(q, 0, { 0, 1, 2 }, 3, -1, &play).empty() && play == -1);   // every entry played
     check(ReorderQueue(q, 5, { 4, 3, 2, 1, 0 }, 8, 4, &play) == std::vector<std::wstring>{ L"e", L"d", L"c", L"b", L"a" } && play == 0);
+    // SortIds: sorted and stable, at every length around the insertion-sort cutoff and well past it
+    uint32_t rnd = 7;
+    for (size_t n : { 0, 1, 2, 12, 13, 25, 1000, 5003 }) {
+        std::vector<uint32_t> key(n);
+        for (uint32_t& k : key) { rnd = rnd * 1103515245u + 12345u; k = (rnd >> 16) % 50; }   // many ties
+        std::vector<uint32_t> ids = Iota(n);
+        SortIds(ids, [&](uint32_t a, uint32_t b) { return Cmp3(key[a], key[b]); });
+        bool ok = ids.size() == n;
+        for (size_t i = 1; i < ids.size(); i++)
+            ok = ok && (key[ids[i - 1]] < key[ids[i]] || (key[ids[i - 1]] == key[ids[i]] && ids[i - 1] < ids[i]));
+        check(ok);
+    }
+    // HashIndex: finds every key through growth; erasing (with probe runs wrapping the table's end)
+    // leaves the others findable
+    {
+        std::vector<uint32_t> keys;
+        HashIndex hi;
+        auto slot = [&](uint32_t k) -> uint32_t& { return hi.Find(k * 7u, [&](uint32_t id) { return keys[id] == k; }); };
+        auto hashOf = [&](uint32_t id) { return keys[id] * 7u; };
+        for (uint32_t k = 0; k < 3000; k++) {
+            slot(k) = (uint32_t)keys.size();
+            keys.push_back(k);
+            hi.Added(hashOf);
+        }
+        bool ok = hi.slots.size() >= 6000;
+        for (uint32_t k = 0; k < 3000; k++) ok = ok && slot(k) == k;
+        for (uint32_t k = 0; k < 3000; k += 3) hi.Erase(slot(k), hashOf);
+        for (uint32_t k = 0; k < 3000; k++) ok = ok && slot(k) == (k % 3 ? k : HashIndex::kEmpty);
+        check(ok && hi.used == 2000);
+        HashIndex small;   // every key homes to the last slot: its run wraps to the front
+        std::vector<uint32_t> ids;
+        auto at = [&](uint32_t k) -> uint32_t& { return small.Find(63, [&](uint32_t id) { return ids[id] == k; }); };
+        for (uint32_t k = 0; k < 5; k++) { at(k) = k; ids.push_back(k); small.Added([](uint32_t) { return 63u; }); }
+        small.Erase(at(1), [](uint32_t) { return 63u; });
+        check(at(0) == 0 && at(1) == HashIndex::kEmpty && at(2) == 2 && at(3) == 3 && at(4) == 4);
+    }
+    // Permute: the same result as building a reordered copy
+    {
+        bool ok = true;
+        for (size_t n : { 0, 1, 2, 7, 100 }) {
+            std::vector<uint32_t> order = Iota(n), v(n), copy(n);
+            for (size_t i = n; i > 1; i--) { rnd = rnd * 1103515245u + 12345u; std::swap(order[i - 1], order[(rnd >> 16) % i]); }
+            for (size_t i = 0; i < n; i++) v[i] = (uint32_t)(i * 10);
+            for (size_t i = 0; i < n; i++) copy[i] = v[order[i]];
+            Permute(v, order);
+            ok = ok && v == copy;
+        }
+        check(ok);
+    }
+    // Against obviously correct references, on many random inputs: SortIds must give exactly what a
+    // stable insertion sort gives, and HashIndex must agree with a plain "is it there" array through
+    // random adds and erases (keys clustered on few hashes, so probe runs collide and wrap).
+    {
+        bool ok = true;
+        for (int round = 0; round < 300 && ok; round++) {
+            rnd = rnd * 1103515245u + 12345u;
+            size_t n = (rnd >> 16) % 300;
+            uint32_t range = 1 + (rnd >> 8) % 40;
+            std::vector<uint32_t> key(n);
+            for (uint32_t& k : key) { rnd = rnd * 1103515245u + 12345u; k = (rnd >> 16) % range; }
+            std::vector<uint32_t> ids = Iota(n), ref = Iota(n);
+            SortIds(ids, [&](uint32_t a, uint32_t b) { return Cmp3(key[a], key[b]); });
+            for (size_t i = 1; i < n; i++)   // reference: stable insertion sort
+                for (size_t j = i; j > 0 && key[ref[j - 1]] > key[ref[j]]; j--) std::swap(ref[j - 1], ref[j]);
+            ok = ids == ref;
+        }
+        check(ok);
+        std::vector<uint32_t> keys;          // id -> key
+        std::vector<int> idOf(500, -1);      // the reference: key -> id, -1 = absent
+        HashIndex hi;
+        auto hashOf = [&](uint32_t id) { return keys[id] % 37; };
+        auto slot = [&](uint32_t k) -> uint32_t& { return hi.Find(k % 37, [&](uint32_t id) { return keys[id] == k; }); };
+        for (int step = 0; step < 20000 && ok; step++) {
+            rnd = rnd * 1103515245u + 12345u;
+            uint32_t k = (rnd >> 16) % 500;
+            uint32_t& s = slot(k);
+            ok = (s == HashIndex::kEmpty) == (idOf[k] < 0) && (idOf[k] < 0 || s == (uint32_t)idOf[k]);
+            if (s == HashIndex::kEmpty) {
+                s = (uint32_t)keys.size();
+                idOf[k] = (int)keys.size();
+                keys.push_back(k);
+                hi.Added(hashOf);
+            } else if ((rnd >> 8) & 1) {
+                hi.Erase(s, hashOf);
+                idOf[k] = -1;
+            }
+        }
+        for (uint32_t k = 0; k < 500 && ok; k++)
+            ok = slot(k) == (idOf[k] < 0 ? HashIndex::kEmpty : (uint32_t)idOf[k]);
+        check(ok);
+    }
     return failed;
 }
 #endif
