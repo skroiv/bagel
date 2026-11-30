@@ -4,8 +4,6 @@
 
 A lightweight music player for Windows. Native Win32 and Media Foundation in a single C++ file, with no frameworks and no third-party libraries. The whole app is one ~220 KB static exe that starts instantly and uses little memory.
 
-> **Made entirely with [Claude](https://claude.ai).** Every line of code, the build script and this README were written by Claude (Anthropic's AI) through [Claude Code](https://claude.com/claude-code), directed by [skroiv](https://github.com/skroiv).
-
 ![Bagel's song list](docs/songs.png)
 
 | Albums | Artists | Album page |
@@ -58,3 +56,7 @@ This program will not transfer any information to other networked systems unless
 ## License
 
 [MIT](LICENSE)
+
+---
+
+> **Made entirely with [Claude](https://claude.ai).** Every line of code, the build script and this README were written by Claude (Anthropic's AI) through [Claude Code](https://claude.com/claude-code), directed by [skroiv](https://github.com/skroiv).
