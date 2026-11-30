@@ -772,7 +772,9 @@ static void ShowTime(double cur, double dur) {   // "position / length" readout
     FormatTime(cur, a, 32);
     FormatTime(dur, b, 32);
     swprintf(buf, 80, L"%s / %s", a, b);
-    SetWindowTextW(g_time, buf);
+    wchar_t shown[80];   // a static repaints on every SetWindowText, even with the same text
+    int n = GetWindowTextW(g_time, shown, 80);
+    if (n != (int)wcslen(buf) || memcmp(buf, shown, n * sizeof(wchar_t)) != 0) SetWindowTextW(g_time, buf);
 }
 
 // Index of the album (by key) or artist (by name, case-insensitively) in g_albums / g_artists, or -1.
@@ -1146,8 +1148,15 @@ static void UpdatePosition() {
         else cur = g_seekTarget;
     }
     ShowTime(cur, dur);
-    if (!g_dragging && dur > 0 && dur < 1e7)
-        SendMessageW(g_seek, TBM_SETPOS, TRUE, (LPARAM)(cur / dur * SEEK_RANGE));
+    if (!g_dragging && dur > 0 && dur < 1e7) {
+        // Only when the thumb would move a pixel: with 10000 steps every tick changed the position, and
+        // each change repaints the whole custom-drawn slider.
+        LPARAM pos = (LPARAM)(cur / dur * SEEK_RANGE), old = SendMessageW(g_seek, TBM_GETPOS, 0, 0);
+        RECT ch;
+        SendMessageW(g_seek, TBM_GETCHANNELRECT, 0, (LPARAM)&ch);
+        long w = std::max<long>(1, ch.right - ch.left);
+        if ((long)(pos * w / SEEK_RANGE) != (long)(old * w / SEEK_RANGE)) SendMessageW(g_seek, TBM_SETPOS, TRUE, pos);
+    }
 }
 
 // The now-playing line is owner-drawn (DrawNowPlaying): bold title, then the artist in the dim regular font.
@@ -1216,8 +1225,13 @@ static RECT EqRect(int row) {
     return r;
 }
 
-static void DrawEq(HDC dc, const RECT& r, bool moving) {
+static void DrawEq(HDC dc, const RECT& r, bool moving, COLORREF bg = CLR_NONE) {
     int bw = S(3), gap = S(2), maxH = S(14), base = (r.top + r.bottom) / 2 + maxH / 2;
+    if (bg != CLR_NONE) {   // animation frame: clear just the bars' box (the row's flat fill is behind it)
+        RECT box = { r.left, base - maxH, r.left + 3 * bw + 2 * gap, base };
+        SetDCBrushColor(dc, bg);
+        FillRect(dc, &box, (HBRUSH)GetStockObject(DC_BRUSH));
+    }
     SetDCBrushColor(dc, kAccent);
     for (int k = 0; k < 3; k++) {
         float f = moving ? 0.25f + 0.75f * fabsf(sinf(g_eqTick * (0.33f + 0.16f * k) + k * 1.7f)) : 0.25f;
@@ -3860,7 +3874,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == IDT_EQ) {   // repaint just the bars, and only when they're on screen
             g_eqTick++;
             int row = CurrentRow();
-            if (row >= 0 && !g_libraryMode && !IsIconic(hwnd)) { RECT r = EqRect(row); InvalidateRect(g_list, &r, FALSE); }
+            if (row >= 0 && !g_libraryMode && !IsIconic(hwnd)) {
+                // Paint the bars straight onto the list: invalidating them made the list redraw the whole
+                // row (pill, cover corners, outline) 12 times a second, about half of Bagel's CPU while playing.
+                RECT r = EqRect(row), client;
+                GetClientRect(g_list, &client);
+                if (r.bottom > client.top && r.top < client.bottom) {   // row on screen
+                    bool selected = ListView_GetItemState(g_list, row, LVIS_SELECTED) != 0;
+                    HDC dc = GetDC(g_list);
+                    DrawEq(dc, r, true, selected ? kRowSel : row == g_hotRow ? kRowHot : kBg);
+                    ReleaseDC(g_list, dc);
+                }
+            }
         }
         else if (wp == IDT_SEARCH) { KillTimer(hwnd, IDT_SEARCH); RebuildView(); }
         else if (wp == IDT_VOLPCT) { KillTimer(hwnd, IDT_VOLPCT); g_volShowing = false; UpdatePosition(); }
