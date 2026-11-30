@@ -60,11 +60,12 @@ enum {
     IDC_MORE, IDC_TAB_PLAYLISTS, IDC_RENAME, IDC_QUEUE, IDC_TAB_SONGS, IDC_PLAY_ALL, IDC_SHUFFLE, IDC_NPCOVER,
     IDM_RESCAN = 300, IDM_SORT_BASE = 400, IDM_REMOVE_BASE = 1000,
     IDM_QUEUE_ADD = 1980, IDM_QUEUE_CLEAR, IDM_SORT_DIR,   // IDM_SORT_DIR: lParam 1 = descending
+    IDM_KEY_LOCAL, IDM_KEY_GLOBAL,                          // Keybinds rows in the settings menu
     IDM_QUEUE_BASE = 3000,   // + queue index (play now / remove)
     IDM_AUTO_BASE = 4000,                                           // + autoplay pick index (play now)
     IDM_PL_REMOVE = 1990, IDM_PL_RENAME, IDM_PL_DELETE, IDM_ADDTO_NEW, IDM_ADDTO_BASE = 2000,
     IDT_POS = 1, IDT_SEARCH = 2, IDT_EQ = 3, IDT_SLEEP = 4, IDT_VOLPCT = 5,
-    HK_PLAYPAUSE = 1, HK_NEXT, HK_PREV, HK_STOP,
+    HK_PLAYPAUSE = 1, HK_NEXT, HK_PREV, HK_STOP, HK_GLOBAL,
 };
 // Test scripts drive a running copy with WM_COMMAND by number (see CLAUDE.md): append new IDs, don't insert.
 static_assert(IDC_LIBRARY == 113 && IDC_HOME == 119, "control IDs used by test scripts moved");
@@ -181,6 +182,8 @@ static std::vector<int> g_viewEntry;           // in a playlist view: playlist e
 
 enum { LOOP_OFF, LOOP_TRACK, LOOP_LIST };
 static int g_loop = LOOP_OFF;
+static UINT g_keyLocal = 'K';                   // play/pause while Bagel is focused (virtual key, 0 = none; saved)
+static UINT g_keyGlobal = VK_F9;                // play/pause from anywhere, via RegisterHotKey (saved)
 static bool g_autoplay = false;                // keep playing similar songs once the list runs out (saved)
 static int g_sleepMin = 0;                     // sleep timer: minutes chosen, kSleepEndOfTrack, or 0 = off (not saved)
 static ULONGLONG g_sleepAt = 0;                // when it pauses (GetTickCount64), for a minutes timer
@@ -1009,6 +1012,13 @@ static void SetMediaKeys(bool on) {
     }
 }
 
+// The global play/pause key is claimed for as long as Bagel runs. False if another app holds it.
+static bool SetGlobalKey(UINT vk) {
+    UnregisterHotKey(g_hwnd, HK_GLOBAL);
+    g_keyGlobal = vk;
+    return !vk || RegisterHotKey(g_hwnd, HK_GLOBAL, MOD_NOREPEAT, vk);
+}
+
 // The playing song's row in g_view, or -1. Kept by PlayRow and RebuildView, so it's O(1); it is a
 // row rather than a song because a playlist can hold the same song twice.
 static int CurrentRow() {
@@ -1295,6 +1305,7 @@ static void SaveSettings() {
     s += L"gridsort=";
     for (int t = 0; t < 3; t++) s += std::to_wstring(g_gridSort[t] * 2 + g_gridRev[t]) + (t < 2 ? L"," : L"\n");
     s += std::wstring(L"autoplay=") + (g_autoplay ? L"1" : L"0") + L"\n";
+    s += L"key=" + std::to_wstring(g_keyLocal) + L"\nglobalkey=" + std::to_wstring(g_keyGlobal) + L"\n";
     for (auto& f : g_folders) s += L"folder=" + f + L"\n";
     WriteUtf8File(g_settingsPath, s);
 }
@@ -1314,6 +1325,8 @@ static void LoadSettings() {
                 if (*p) p++;
             }
         }
+        else if (line.compare(0, 4, L"key=") == 0) g_keyLocal = (UINT)std::clamp(_wtoi(line.c_str() + 4), 0, 254);
+        else if (line.compare(0, 10, L"globalkey=") == 0) g_keyGlobal = (UINT)std::clamp(_wtoi(line.c_str() + 10), 0, 254);
         else if (line.compare(0, 9, L"autoplay=") == 0) g_autoplay = _wtoi(line.c_str() + 9) != 0;
         else if (line.compare(0, 7, L"folder=") == 0 && line.size() > 7) g_folders.push_back(line.substr(7));
     }
@@ -1945,6 +1958,8 @@ static POINT g_popGrab, g_popDragPos;   // pointer minus the row's corner at the
                                         // (both in popup client coordinates)
 enum { IDT_POP_FG = 1, IDT_POP_SLIDE = 2 };
 static bool g_popCheckCol = false, g_popGrowUp = false;
+static bool g_popCapture = false;      // key-capture popup: the next key (not a modifier) closes it...
+static UINT g_popKey = 0;              // ...and lands here (VK_ESCAPE = cancelled)
 static int g_popOpen = -1;               // index of the open dropdown, or -1
 static int g_popScroll = 0, g_popMaxH = 0;   // a popup taller than g_popMaxH scrolls (wheel); rows are
 static int g_popContentH = 0;                // laid out g_popScroll px up, so their rects stay client coords
@@ -2389,6 +2404,12 @@ static int ShowPopup(HWND anchor, std::vector<PopupItem> items, bool checkColumn
             if (msg.hwnd != p) { DestroyWindow(p); continue; }
             break;
         case WM_KEYDOWN: case WM_SYSKEYDOWN:
+            if (g_popCapture) {
+                UINT vk = (UINT)msg.wParam;
+                bool mod = vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN;
+                if (!mod) { g_popKey = vk; DestroyWindow(p); }
+                continue;
+            }
             SendMessageW(p, WM_KEYDOWN, msg.wParam, msg.lParam);
             continue;
         case WM_MOUSEWHEEL:   // goes to the focus window; the popup scrolls instead
@@ -2587,6 +2608,25 @@ static void ShowSortMenu() {   // sort keys, then the Ascending | Descending swi
     if (int id = ShowPopup(g_sortBtn, std::move(items), true)) SendMessageW(g_hwnd, WM_COMMAND, id, 0);
 }
 
+static std::wstring KeyName(UINT vk) {
+    if (!vk) return L"None";
+    UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    bool ext = (vk >= VK_PRIOR && vk <= VK_DELETE) || vk == VK_DIVIDE || vk == VK_NUMLOCK;
+    wchar_t buf[64];
+    if (sc && GetKeyNameTextW((LONG)((sc << 16) | (ext ? 1u << 24 : 0)), buf, 64) > 0) return buf;
+    return L"Key " + std::to_wstring(vk);
+}
+
+// A popup that waits for one key: returns its virtual key, 0 for Backspace (no key), VK_ESCAPE to cancel
+// (also when it is clicked away).
+static UINT CaptureKey(const wchar_t* prompt) {
+    g_popCapture = true;
+    g_popKey = VK_ESCAPE;
+    ShowPopup(g_settings, { { 0, prompt, PI_HEADER }, { 0, L"Esc cancels · Backspace clears", PI_HEADER } }, false);
+    g_popCapture = false;
+    return g_popKey == VK_BACK ? 0 : g_popKey;
+}
+
 static void ShowSettingsMenu() {
     std::vector<PopupItem> items;
     items.push_back({ IDC_ADD, L"Add folders…" });
@@ -2596,8 +2636,25 @@ static void ShowSettingsMenu() {
         for (size_t i = 0; i < g_folders.size(); i++)
             items.push_back({ IDM_REMOVE_BASE + (int)i, g_folders[i] });
     }
+    items.push_back({ 0, L"Keybinds", PI_DROPDOWN });
+    items.push_back({ IDM_KEY_LOCAL, L"Play / pause:  " + KeyName(g_keyLocal), PI_ITEM, false, true, true });
+    items.push_back({ IDM_KEY_GLOBAL, L"Play / pause anywhere:  " + KeyName(g_keyGlobal), PI_ITEM, false, true, true });
     items.push_back({ 0, L"by skroiv", PI_HEADER });   // never highlighted, no separator above it
-    if (int id = ShowPopup(g_settings, std::move(items), false)) SendMessageW(g_hwnd, WM_COMMAND, id, 0);
+    int id = ShowPopup(g_settings, std::move(items), false);
+    if (id == IDM_KEY_LOCAL || id == IDM_KEY_GLOBAL) {
+        bool global = id == IDM_KEY_GLOBAL;
+        UINT vk = CaptureKey(global ? L"Press a key to play / pause from anywhere" : L"Press a key to play / pause");
+        if (vk == VK_ESCAPE) return;
+        if (global) {
+            UINT old = g_keyGlobal;
+            if (!SetGlobalKey(vk)) {
+                MessageBoxW(g_hwnd, (KeyName(vk) + L" is already used by another app.").c_str(), L"Bagel", MB_ICONWARNING);
+                SetGlobalKey(old);
+                return;
+            }
+        } else g_keyLocal = vk;
+        SaveSettings();
+    } else if (id) SendMessageW(g_hwnd, WM_COMMAND, id, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -3388,6 +3445,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CreateFonts();
         CreateControls();
         ApplyFonts();
+        SetGlobalKey(g_keyGlobal);   // held by another app: it just does nothing until changed in Keybinds
         return 0;
     }
     case WM_SIZE: {   // minimized: no layout, and the display timers stop (PlayTimers skips them meanwhile)
@@ -3638,7 +3696,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_HOTKEY:
         switch (wp) {
-        case HK_PLAYPAUSE: TogglePlay(); break;
+        case HK_PLAYPAUSE: case HK_GLOBAL: TogglePlay(); break;
         case HK_NEXT: PlayRelative(+1); break;
         case HK_PREV: PlayPrev(); break;
         case HK_STOP: StopPlayback(); break;
@@ -3868,6 +3926,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             HWND focus = GetFocus();
             bool ctrl = GetKeyState(VK_CONTROL) < 0;
             if (msg.wParam == VK_SPACE && focus != g_search && focus != g_renameEdit && !ctrl) { TogglePlay(); continue; }
+            if (g_keyLocal && msg.wParam == g_keyLocal && focus != g_search && focus != g_renameEdit && !ctrl) { TogglePlay(); continue; }
             if (ctrl && msg.wParam == 'F') { SetFocus(g_search); SendMessageW(g_search, EM_SETSEL, 0, -1); continue; }
         }
         if (IsDialogMessageW(hwnd, &msg)) continue;
