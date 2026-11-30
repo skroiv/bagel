@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.png" width="128" alt="Bagel logo"></p>
+
 # Bagel
 
 A lightweight music player for Windows. Native Win32 and Media Foundation in a single C++ file, with no frameworks and no third-party libraries. The whole app is one ~220 KB static exe that starts instantly and uses little memory.
