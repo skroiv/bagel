@@ -6,6 +6,12 @@ A lightweight music player for Windows. Native Win32 and Media Foundation in a s
 
 > **Made entirely with [Claude](https://claude.ai).** Every line of code, the build script and this README were written by Claude (Anthropic's AI) through [Claude Code](https://claude.com/claude-code), directed by [skroiv](https://github.com/skroiv).
 
+![Bagel's song list](docs/songs.png)
+
+| Albums | Artists | Album page |
+|---|---|---|
+| ![Albums tab](docs/albums.png) | ![Artists tab](docs/artists.png) | ![An album's tracks](docs/album.png) |
+
 ## Features
 
 - **Library**: point it at your music folders and it scans them in the background, reading tags (title, artist, album, year, track, length) and album art.
