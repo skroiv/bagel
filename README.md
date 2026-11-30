@@ -45,15 +45,6 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -test  # build and run the 
 
 Settings and playlists are stored in `%APPDATA%\Bagel` (`settings.txt` and `playlists.txt`, plain UTF-8 text). Bagel never modifies your music files.
 
-## Code signing policy
-
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org) *(application pending; releases are unsigned until it's approved)*.
-
-Release builds are made from this repository's source by [GitHub Actions](.github/workflows/build.yml) on GitHub-hosted runners, and every signing request is approved by hand.
-
-- Committers and reviewers: [skroiv](https://github.com/skroiv)
-- Approvers: [skroiv](https://github.com/skroiv)
-
 ## Privacy
 
 This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
