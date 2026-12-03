@@ -42,7 +42,7 @@ if ($broken) {
 clang++ -std=c++17 -Oz -flto -s -municode -mwindows -static -fno-exceptions -fno-rtti -fno-threadsafe-statics `
     -ffunction-sections -fdata-sections -Wall -Wno-unused-function @extra `
     src/main.cpp build/app.res -o $out '-Wl,--gc-sections' '-Wl,-Map=build/bagel.map' `
-    -lole32 -loleaut32 -luuid -lcomctl32 -lshell32 -lshlwapi -lmfplat -lmfuuid -luxtheme -ldwmapi -lpropsys -lgdiplus
+    -lole32 -loleaut32 -luuid -lcomctl32 -lshell32 -lshlwapi -lmfplat -lmfuuid -luxtheme -ldwmapi -lpropsys -lgdiplus -lwinhttp
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 # Size guard, read from the linker map:
@@ -116,7 +116,7 @@ $size = (Get-Item $out).Length / 1KB
 # Size budget: catches growth the guards above can't name (a toolchain update, a heavy new API).
 # Locally it only warns, so work in progress isn't blocked; CI (which builds the releases) fails.
 # When a change is worth the bytes, raise this on purpose in the same commit.
-$budgetKB = 128
+$budgetKB = 136   # 128 -> 136: Check for updates (WinHTTP) landed at exactly 128
 if ($size -gt $budgetKB) {
     "Size budget: {0:N1} KB is over the {1} KB budget. Find what grew (link with -Wl,-Map=...)," -f $size, $budgetKB
     "or raise `$budgetKB in build.ps1 if the growth is intended."

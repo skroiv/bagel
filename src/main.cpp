@@ -25,6 +25,7 @@
 #include <mfmediaengine.h>
 #include <propsys.h>
 #include <propvarutil.h>
+#include <winhttp.h>
 #include <initguid.h>   // instantiate the PKEY_* constants below in this file
 #include <propkey.h>
 
@@ -196,6 +197,7 @@ enum {
     IDM_RESCAN = 300, IDM_SORT_BASE = 400, IDM_REMOVE_BASE = 1000,
     IDM_QUEUE_ADD = 1980, IDM_QUEUE_CLEAR, IDM_SORT_DIR,   // IDM_SORT_DIR: lParam 1 = descending
     IDM_KEY_LOCAL, IDM_KEY_GLOBAL,                          // Keybinds rows in the settings menu
+    IDM_UPDATE,                                             // settings menu: Check for updates
     IDM_QUEUE_BASE = 3000,   // + queue index (play now / remove)
     IDM_AUTO_BASE = 4000,                                           // + autoplay pick index (play now)
     IDM_PL_REMOVE = 1990, IDM_PL_RENAME, IDM_PL_DELETE, IDM_ADDTO_NEW, IDM_ADDTO_BASE = 2000,
@@ -210,8 +212,10 @@ enum {
     WM_APP_MEDIA,                 // wParam = MF_MEDIA_ENGINE_EVENT
     WM_APP_META,                  // wParam = generation, lParam = number of tracks with tags read
     WM_APP_THUMB,                 // lParam = ThumbResult*
+    WM_APP_UPDATE,                // lParam = std::wstring* latest tag ("" = check failed)
 };
 static const wchar_t* kAppName = L"Bagel";
+static const wchar_t* kVersionTag = L"v1.1.0";   // keep in step with app.rc's VERSIONINFO (release tags are v<version>)
 static const int SEEK_RANGE = 10000;
 
 // AMOLED palette: pure black background, near-black surfaces
@@ -2817,6 +2821,94 @@ static UINT CaptureKey(const wchar_t* prompt) {
     return g_popKey == VK_BACK ? 0 : g_popKey;
 }
 
+// ---------------------------------------------------------------------------
+// Update from GitHub releases: the only network access Bagel makes, and only when asked.
+// ---------------------------------------------------------------------------
+static bool g_updating, g_relaunch;
+
+static std::wstring ExePath() {
+    wchar_t buf[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    return std::wstring(buf, n < MAX_PATH ? n : 0);
+}
+
+// GET https://github.com<path>. With location set, doesn't follow a redirect but returns its target;
+// with file set, writes a 200 body there. Returns the HTTP status, 0 on any failure.
+static DWORD GitHubGet(HINTERNET conn, const std::wstring& path, std::wstring* location, HANDLE file) {
+    HINTERNET req = WinHttpOpenRequest(conn, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!req) return 0;
+    DWORD status = 0, size = sizeof(status);
+    if (location) { DWORD off = WINHTTP_DISABLE_REDIRECTS; WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof(off)); }
+    if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(req, nullptr) &&
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX)) {
+        wchar_t buf[1024];
+        DWORD len = sizeof(buf);
+        if (location && WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, buf, &len, WINHTTP_NO_HEADER_INDEX)) *location = buf;
+        static char chunk[16384];   // only the update thread uses it, one at a time (g_updating)
+        DWORD got, wrote;
+        while (file && status == 200) {
+            if (!WinHttpReadData(req, chunk, sizeof(chunk), &got)) { status = 0; break; }   // cut off: don't keep half an exe
+            if (!got) break;
+            if (!WriteFile(file, chunk, got, &wrote, nullptr) || wrote != got) { status = 0; break; }
+        }
+    }
+    WinHttpCloseHandle(req);
+    return status;
+}
+
+// Worker: reads the latest tag from where /releases/latest redirects, and if it isn't ours,
+// downloads that release's bagel.exe beside ours as bagel.exe.new (WM_APP_UPDATE swaps it in).
+static DWORD WINAPI UpdateThread(void* hwnd) {
+    std::wstring* tag = new std::wstring;
+    HINTERNET s = WinHttpOpen(L"Bagel", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET c = s ? WinHttpConnect(s, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0) : nullptr;
+    std::wstring loc;
+    if (c && GitHubGet(c, L"/skroiv/bagel/releases/latest", &loc, nullptr) / 100 == 3) {
+        size_t at = loc.find(L"/releases/tag/");
+        if (at != std::wstring::npos) *tag = loc.substr(at + 14);
+    }
+    if (!tag->empty() && *tag != kVersionTag) {
+        std::wstring part = ExePath() + L".new";
+        HANDLE f = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        bool ok = f != INVALID_HANDLE_VALUE && GitHubGet(c, L"/skroiv/bagel/releases/download/" + *tag + L"/bagel.exe", nullptr, f) == 200;
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        if (!ok) { DeleteFileW(part.c_str()); tag->clear(); }
+    }
+    if (c) WinHttpCloseHandle(c);
+    if (s) WinHttpCloseHandle(s);
+    if (!PostMessageW((HWND)hwnd, WM_APP_UPDATE, 0, (LPARAM)tag)) delete tag;
+    return 0;
+}
+
+static void CheckForUpdates() {
+    if (g_updating) return;
+    HANDLE th = CreateThread(nullptr, 0, UpdateThread, g_hwnd, 0, nullptr);
+    if (th) { g_updating = true; CloseHandle(th); }
+}
+
+static void OnUpdateChecked(std::wstring tag) {
+    g_updating = false;
+    std::wstring exe = ExePath(), fresh = exe + L".new", old = exe + L".old";
+    if (tag.empty()) {
+        MessageBoxW(g_hwnd, L"Couldn't check for updates. Check your internet connection and try again.", kAppName, MB_ICONWARNING);
+    } else if (tag == kVersionTag) {
+        MessageBoxW(g_hwnd, (std::wstring(L"Bagel is up to date (") + kVersionTag + L").").c_str(), kAppName, MB_ICONINFORMATION);
+    } else if (MessageBoxW(g_hwnd, (L"Bagel " + tag + L" is ready (you have " + kVersionTag + L").\nRestart Bagel now to update?").c_str(),
+                           kAppName, MB_YESNO | MB_ICONQUESTION) != IDYES) {
+        DeleteFileW(fresh.c_str());
+    } else if (DeleteFileW(old.c_str()), !MoveFileExW(exe.c_str(), old.c_str(), 0)) {   // a running exe can be renamed, not overwritten
+        DeleteFileW(fresh.c_str());
+        MessageBoxW(g_hwnd, L"Couldn't update: Bagel's folder isn't writable.", kAppName, MB_ICONWARNING);
+    } else if (!MoveFileExW(fresh.c_str(), exe.c_str(), 0)) {
+        MoveFileExW(old.c_str(), exe.c_str(), 0);
+        DeleteFileW(fresh.c_str());
+        MessageBoxW(g_hwnd, L"Couldn't update: the new version couldn't be put in place.", kAppName, MB_ICONWARNING);
+    } else {
+        g_relaunch = true;   // started after the message loop, once this window has let go of its hotkeys
+        DestroyWindow(g_hwnd);
+    }
+}
+
 static void ShowSettingsMenu() {
     std::vector<PopupItem> items;
     items.push_back({ IDC_ADD, L"Add folders…" });
@@ -2829,6 +2921,7 @@ static void ShowSettingsMenu() {
     items.push_back({ 0, L"Keybinds", PI_DROPDOWN });
     items.push_back({ IDM_KEY_LOCAL, L"Play / pause:  " + KeyName(g_keyLocal), PI_ITEM, false, true, true });
     items.push_back({ IDM_KEY_GLOBAL, L"Play / pause anywhere:  " + KeyName(g_keyGlobal), PI_ITEM, false, true, true });
+    items.push_back({ IDM_UPDATE, g_updating ? L"Checking for updates…" : L"Check for updates", PI_ITEM, false, !g_updating });
     items.push_back({ 0, L"by skroiv", PI_HEADER });   // never highlighted, no separator above it
     int id = ShowPopup(g_settings, std::move(items), false);
     if (id == IDM_KEY_LOCAL || id == IDM_KEY_GLOBAL) {
@@ -3798,6 +3891,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (HIWORD(wp) == STN_CLICKED || HIWORD(wp) == STN_DBLCLK) { g_muted = !g_muted; ApplyVolume(); ShowVolume(); }
             break;
         case IDM_RESCAN: StartScan(); break;
+        case IDM_UPDATE: CheckForUpdates(); break;
         case IDC_PLAY: TogglePlay(); break;
         case IDC_PREV: PlayPrev(); break;
         case IDC_NEXT: PlayRelative(+1); break;
@@ -3957,6 +4051,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         return 0;
+    case WM_APP_UPDATE: {
+        std::wstring* tag = (std::wstring*)lp;
+        OnUpdateChecked(std::move(*tag));
+        delete tag;
+        return 0;
+    }
     case WM_APP_THUMB: {
         ThumbResult* r = (ThumbResult*)lp;
         Thumb* th = FindThumb(r->key);
@@ -4140,6 +4240,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
 
+    DeleteFileW((ExePath() + L".old").c_str());   // left by the last update (see OnUpdateChecked)
     InitSettingsPath();
     bool firstRun = !g_settingsPath.empty() && GetFileAttributesW(g_settingsPath.c_str()) == INVALID_FILE_ATTRIBUTES;
     LoadSettings();
@@ -4228,6 +4329,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     if (g_engine) { g_engine->Shutdown(); g_engine->Release(); }
     MFShutdown();
+    if (g_relaunch) {
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        if (CreateProcessW(ExePath().c_str(), nullptr, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
     CoUninitialize();
     return 0;
 }

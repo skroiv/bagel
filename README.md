@@ -53,6 +53,8 @@ Settings and playlists are stored in `%APPDATA%\Bagel` (`settings.txt` and `play
 
 This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
+The only network access is **Settings → Check for updates**, which asks github.com for the latest release and, if there is a newer one, downloads its `bagel.exe`.
+
 ## License
 
 [MIT](LICENSE)
