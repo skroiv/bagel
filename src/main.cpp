@@ -4010,11 +4010,12 @@ static LRESULT OnNotify(NMHDR* nm) {
             // rounded selection / hover pill instead of the classic square highlight and focus box
             cd->nmcd.uItemState &= ~(CDIS_SELECTED | CDIS_FOCUS | CDIS_HOT);
             bool current = i == CurrentRow();
-            if (selected || i == g_hotRow || current) {   // the playing row gets a red outline
+            // only the hovered row is filled: the clicked row keeps no highlight after the pointer leaves
+            if (i == g_hotRow || current) {   // the playing row gets a red outline
                 RECT r;
                 ListView_GetItemRect(g_list, i, &r, LVIR_BOUNDS);
                 InflateRect(&r, 0, -S(2));
-                COLORREF fill = selected ? kRowSel : i == g_hotRow ? kRowHot : kBg;
+                COLORREF fill = i == g_hotRow ? kRowHot : kBg;
                 RoundFill(cd->nmcd.hdc, r, fill, current ? kAccent : fill, S(10));
             }
             cd->clrText = kText;
@@ -4047,8 +4048,7 @@ static LRESULT OnNotify(NMHDR* nm) {
             return CDRF_SKIPDEFAULT;
         }
         if (cd->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT && i < (int)g_view.size()) {
-            bool selected = ListView_GetItemState(g_list, i, LVIS_SELECTED) != 0;
-            DrawThumb(cd->nmcd.hdc, i, selected ? kRowSel : i == g_hotRow ? kRowHot : kBg);
+            DrawThumb(cd->nmcd.hdc, i, i == g_hotRow ? kRowHot : kBg);
         }
         return CDRF_DODEFAULT;
     }
@@ -4335,9 +4335,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 RECT r = EqRect(row), client;
                 GetClientRect(g_list, &client);
                 if (r.bottom > client.top && r.top < client.bottom) {   // row on screen
-                    bool selected = ListView_GetItemState(g_list, row, LVIS_SELECTED) != 0;
                     HDC dc = GetDC(g_list);
-                    DrawEq(dc, r, true, selected ? kRowSel : row == g_hotRow ? kRowHot : kBg);
+                    DrawEq(dc, r, true, row == g_hotRow ? kRowHot : kBg);
                     ReleaseDC(g_list, dc);
                 }
             }
