@@ -2896,7 +2896,7 @@ static LRESULT CALLBACK QueueProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (row.kind == QP_HEADER) {
                 SelectObject(dc, g_fontBold);
                 SetTextColor(dc, row.index == 0 && g_queue.empty() ? kDim : kText);
-                const wchar_t* text = row.index == 1 ? L"Next"
+                const wchar_t* text = row.index == 1 ? L"Next:"
                                     : g_queue.empty() ? L"Queue is empty" : L"Up next";
                 RECT t = { r.left + S(8), r.top, r.right - S(8), r.bottom };
                 DrawTextW(dc, text, -1, &t, f | DT_VCENTER);
