@@ -1198,7 +1198,7 @@ static void SetNowPlaying() {
     InvalidateRect(g_nowPlaying, nullptr, FALSE);
     InvalidateRect(g_npCover, nullptr, FALSE);
     if (g_fullView) { InvalidateRect(g_hwnd, &g_fullArea, FALSE); RefreshQueuePanel(); }
-    if (title[0]) swprintf(buf, 600, L"%s - %s", title, kAppName);
+    if (title[0]) swprintf(buf, 600, L"Playing \"%s\" - %s", title, kAppName);   // window title
     SetWindowTextW(g_hwnd, title[0] ? buf : kAppName);
 }
 
@@ -1272,7 +1272,18 @@ static void PlayTimers(bool on) {
 }
 
 // Nothing is playing any more (stopped, list ran out, or too many errors): release the media keys.
+// Shows or hides the player bar when a song gets loaded or lost (Layout decides from g_loaded / g_cur).
+static void UpdatePlayerBar() {
+    static bool shown = false;
+    bool player = g_loaded || g_cur >= 0;
+    if (player == shown) return;
+    shown = player;
+    if (!player && g_fullView) { g_fullView = false; SetFocus(g_list); InvalidateRect(g_hwnd, nullptr, TRUE); }
+    Relayout();
+}
+
 static void PlaybackIdle() {
+    UpdatePlayerBar();
     PlayTimers(false);
     SetMediaKeys(false);
     UpdatePosition();
@@ -1293,6 +1304,7 @@ static void StartTrack(int32_t track, int row) {
     SysFreeString(url);
     g_engine->Play();
     g_loaded = true;
+    UpdatePlayerBar();
     SetMediaKeys(true);
     RedrawRow(oldRow);
     if (!g_libraryMode && row >= 0) ListView_EnsureVisible(g_list, row, FALSE);
@@ -1760,11 +1772,11 @@ static void RoundFill(HDC dc, const RECT& r, COLORREF fill, COLORREF border, int
     });
 }
 
-// ---- filled, rounded icons (GDI+) for previous / play / pause / next and the speaker ----
+// ---- filled icons (GDI+) for previous / play / pause / next and the speaker ----
 enum { ICON_PREV, ICON_NEXT, ICON_PLAY, ICON_PAUSE, ICON_MUTE, ICON_VOL1, ICON_VOL2, ICON_VOL3, ICON_SEARCH, ICON_FILTER, ICON_COG };
 
-// Draws icon `kind` centred in `r`. Shapes are filled and then traced with a round-joined pen, which
-// softens every corner; lines get round caps.
+// Draws icon `kind` centred in `r`. Shapes are filled and then traced with a miter-joined pen (same size
+// as the old rounded trace, but sharp corners); lines get square caps.
 static void DrawShapeIcon(HDC dc, const RECT& r, int kind, COLORREF col, float scale = 0.8f) {
     using namespace Gdiplus;
     Graphics g(dc);
@@ -1775,9 +1787,9 @@ static void DrawShapeIcon(HDC dc, const RECT& r, int kind, COLORREF col, float s
     SolidBrush brush(c);
     auto pen = [&](float w) {   // w in 96-dpi pixels
         Pen* p = new Pen(c, w * k);
-        p->SetLineJoin(LineJoinRound);
-        p->SetStartCap(LineCapRound);
-        p->SetEndCap(LineCapRound);
+        p->SetLineJoin(LineJoinMiter);   // sharp corners, by request (they used to be rounded)
+        p->SetStartCap(LineCapSquare);
+        p->SetEndCap(LineCapSquare);
         return p;
     };
     // fill a polygon given in 96-dpi units around the centre, with corners rounded by `round` px
@@ -1926,13 +1938,7 @@ static void DrawNowPlaying(const DRAWITEMSTRUCT* di) {
     FillSolid(dc, r, kBg);
     SetBkMode(dc, TRANSPARENT);
     const UINT f = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
-    if (g_npTitle.empty()) {   // nothing loaded (the cover beside it shows a ring)
-        HGDIOBJ of = SelectObject(dc, g_font);
-        SetTextColor(dc, kDim);
-        DrawTextW(dc, L"Nothing playing.", -1, &r, f);
-        SelectObject(dc, of);
-        return;
-    }
+    if (g_npTitle.empty()) return;   // nothing loaded (the player bar is hidden then anyway)
     HGDIOBJ of = SelectObject(dc, g_fontBold);
     RECT t = r;
     DrawTextW(dc, g_npTitle.c_str(), -1, &t, f | DT_CALCRECT);
@@ -2787,7 +2793,7 @@ static void PaintFullView(HDC wdc) {
     HGDIOBJ of = SelectObject(dc, g_fontTitle);
     SetTextColor(dc, kText);
     RECT t = g_fullTitle;
-    DrawTextW(dc, g_npTitle.empty() ? L"Nothing playing." : g_npTitle.c_str(), -1, &t, f);
+    DrawTextW(dc, g_npTitle.c_str(), -1, &t, f);
     SelectObject(dc, g_font);
     SetTextColor(dc, kDim);
     t = g_fullSub;
@@ -2881,7 +2887,7 @@ static LRESULT CALLBACK QueueProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (row.kind == QP_HEADER) {
                 SelectObject(dc, g_fontBold);
                 SetTextColor(dc, row.index == 0 && g_queue.empty() ? kDim : kText);
-                const wchar_t* text = row.index == 1 ? L"Autoplay · when the list ends"
+                const wchar_t* text = row.index == 1 ? L"Next"
                                     : g_queue.empty() ? L"Queue is empty" : L"Up next";
                 RECT t = { r.left + S(8), r.top, r.right - S(8), r.bottom };
                 DrawTextW(dc, text, -1, &t, f | DT_VCENTER);
@@ -3263,8 +3269,10 @@ static void CreateFonts() {
 }
 
 // Sends volume/mute to the engine and picks the speaker glyph (Segoe MDL2: Mute, Volume1..3).
+// The slider is linear but loudness isn't: a cubic curve keeps the low end quiet (1% is 0.0001 amplitude).
 static void ApplyVolume() {
-    if (g_engine) g_engine->SetVolume(g_muted ? 0.0 : g_volume / 100.0);
+    double v = g_volume / 100.0;
+    if (g_engine) g_engine->SetVolume(g_muted ? 0.0 : v * v * v);
     const wchar_t* glyph = (g_muted || g_volume == 0) ? L""
                          : g_volume < 34 ? L"" : g_volume < 67 ? L"" : L"";
     SetWindowTextW(g_volIcon, glyph);   // kept for screen readers; drawn by DrawShapeIcon (WM_DRAWITEM)
@@ -3283,6 +3291,16 @@ static void ShowVolume() {
     SetWindowTextW(g_time, buf);
     g_volShowing = true;
     SetTimer(g_hwnd, IDT_VOLPCT, 1500, nullptr);   // restarted by every change
+}
+
+// Up / Down: volume ±5%, from the level rounded to the nearest 5 (47 goes to 50 up, 40 down). Unmutes,
+// as moving the slider does.
+static void StepVolume(int by) {
+    g_volume = std::clamp((g_volume + 2) / 5 * 5 + by, 0, 100);
+    g_muted = false;
+    SendMessageW(g_vol, TBM_SETPOS, TRUE, g_volume);
+    ApplyVolume();
+    ShowVolume();
 }
 
 static void ApplyFonts() {
@@ -3549,12 +3567,16 @@ static void Layout(int w, int h) {
     // rename box sits over the heading; StartRename/EndRename handle showing it
     d = DeferWindowPos(d, g_renameEdit, nullptr, titleX, barY + (barH - S(26)) / 2, renameW, S(26), SWP_NOZORDER);
 
+    // The player bar (now-playing line + controls) only shows once a song is loaded; before that the list
+    // runs to the bottom.
+    bool player = g_loaded || g_cur >= 0;
+    UINT bar = SWP_NOZORDER | (player ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
     int ctrlY = h - m - btnH;
     int npY = ctrlY - S(8) - S(20);
     // The list is made wider by the native scroll bar's width and clipped back with a window
     // region, so the native bar is never seen; the slim bar sits in the gutter beside it.
     int listY = detail ? barY + barH + S(8) : m + rowH + m;
-    int listH = std::max(0, npY - S(8) - listY);
+    int listH = std::max(0, (player ? npY - S(8) : h - m) - listY);
     int gutter = S(12), sbw = GetSystemMetricsForDpi(SM_CXVSCROLL, g_dpi);
     int visW = std::max(S(100), w - 2 * m - gutter);
     d = DeferWindowPos(d, g_list, nullptr, m, listY, visW + sbw, listH, lib);
@@ -3571,9 +3593,9 @@ static void Layout(int w, int h) {
     d = DeferWindowPos(d, g_queuePanel, nullptr, panelX, m, std::max(0, panelW), std::max(0, h - 2 * m), show(panel));
     int barR = panel ? panelX - S(16) : w - m;
     int timeW = S(120), coverSz = ctrlY + btnH - npY, leftX = full ? m : m + coverSz + S(12);   // cover: now-playing line + controls
-    d = DeferWindowPos(d, g_npCover, nullptr, m, npY, coverSz, coverSz, lib);
-    d = DeferWindowPos(d, g_nowPlaying, nullptr, leftX + S(4), npY, barR - timeW - S(4) - leftX - S(4), S(20), lib);
-    d = DeferWindowPos(d, g_time, nullptr, barR - timeW, npY, timeW, S(20), SWP_NOZORDER);
+    d = DeferWindowPos(d, g_npCover, nullptr, m, npY, coverSz, coverSz, show(player && !full));
+    d = DeferWindowPos(d, g_nowPlaying, nullptr, leftX + S(4), npY, barR - timeW - S(4) - leftX - S(4), S(20), show(player && !full));
+    d = DeferWindowPos(d, g_time, nullptr, barR - timeW, npY, timeW, S(20), bar);
     if (full) {
         int top = m + barH + S(12), bottom = npY - S(16), titleH = S(36), subH = S(24);
         int leftW = barR - m, textH = titleH + subH + S(10);
@@ -3590,15 +3612,15 @@ static void Layout(int w, int h) {
     int x = leftX;
     HWND tb[] = { g_prev, g_play, g_next };
     int tpH = S(32);   // transport buttons: a bit smaller than the row, centred on it
-    for (HWND b : tb) { d = DeferWindowPos(d, b, nullptr, x, ctrlY + (btnH - tpH) / 2, tpH, tpH, SWP_NOZORDER); x += tpH + S(4); }
+    for (HWND b : tb) { d = DeferWindowPos(d, b, nullptr, x, ctrlY + (btnH - tpH) / 2, tpH, tpH, bar); x += tpH + S(4); }
     x += S(10);
     // right end: [speaker][volume][queue][...]
     int volW = S(110), iconW = S(28), moreW = S(30), volX = barR - 2 * moreW - S(6) - volW;
-    d = DeferWindowPos(d, g_queueBtn, nullptr, barR - 2 * moreW - S(2), ctrlY + (btnH - moreW) / 2 + S(1), moreW, moreW, SWP_NOZORDER);   // +S(1): its glyph sits 1 px high
-    d = DeferWindowPos(d, g_seek, nullptr, x, ctrlY + S(4), std::max(S(40), volX - iconW - S(12) - x), btnH - S(8), SWP_NOZORDER);
-    d = DeferWindowPos(d, g_volIcon, nullptr, volX - iconW, ctrlY, iconW, btnH, SWP_NOZORDER);
-    d = DeferWindowPos(d, g_vol, nullptr, volX, ctrlY + S(4), volW, btnH - S(8), SWP_NOZORDER);
-    d = DeferWindowPos(d, g_more, nullptr, barR - moreW, ctrlY + (btnH - moreW) / 2, moreW, moreW, SWP_NOZORDER);
+    d = DeferWindowPos(d, g_queueBtn, nullptr, barR - 2 * moreW - S(2), ctrlY + (btnH - moreW) / 2 + S(1), moreW, moreW, bar);   // +S(1): its glyph sits 1 px high
+    d = DeferWindowPos(d, g_seek, nullptr, x, ctrlY + S(4), std::max(S(40), volX - iconW - S(12) - x), btnH - S(8), bar);
+    d = DeferWindowPos(d, g_volIcon, nullptr, volX - iconW, ctrlY, iconW, btnH, bar);
+    d = DeferWindowPos(d, g_vol, nullptr, volX, ctrlY + S(4), volW, btnH - S(8), bar);
+    d = DeferWindowPos(d, g_more, nullptr, barR - moreW, ctrlY + (btnH - moreW) / 2, moreW, moreW, bar);
     EndDeferWindowPos(d);
     SetWindowRgn(g_list, CreateRectRgn(0, 0, visW, listH), TRUE);   // the system owns the region afterwards
 
@@ -4121,28 +4143,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         }
         if (((DRAWITEMSTRUCT*)lp)->hwndItem == g_nowPlaying) { DrawNowPlaying((DRAWITEMSTRUCT*)lp); return TRUE; }
-        if (((DRAWITEMSTRUCT*)lp)->hwndItem == g_npCover) {   // playing song's cover (note placeholder when none)
+        if (((DRAWITEMSTRUCT*)lp)->hwndItem == g_npCover) {   // playing song's cover
             const DRAWITEMSTRUCT* di = (DRAWITEMSTRUCT*)lp;
             if (g_cur >= 0) DrawCover(di->hDC, di->rcItem, (uint32_t)g_cur, true, 0, kBg);
-            else {   // nothing playing: a small white sad face with x eyes
-                FillSolid(di->hDC, di->rcItem, kBg);
-                Gdiplus::Graphics g(di->hDC);
-                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
-                float k = g_dpi / 96.0f;   // drawn in 96-dpi units around the centre
-                Gdiplus::Pen pen(Gdiplus::Color(255, GetRValue(kText), GetGValue(kText), GetBValue(kText)), 2.2f * k);
-                pen.SetStartCap(Gdiplus::LineCapRound);
-                pen.SetEndCap(Gdiplus::LineCapRound);
-                float cx = (di->rcItem.left + di->rcItem.right) / 2.0f, cy = (di->rcItem.top + di->rcItem.bottom) / 2.0f;
-                // just two x's and a shallow arc (a sideways "("), spanning y -8.6..+8.6 so it's centred in the box
-                for (float ex : { -10.0f, 10.0f }) {
-                    float x = cx + ex * k, y = cy - 5.1f * k, e = 3.5f * k;
-                    g.DrawLine(&pen, x - e, y - e, x + e, y + e);
-                    g.DrawLine(&pen, x - e, y + e, x + e, y - e);
-                }
-                // top of a radius-12 circle whose top is at y +6.4; 235°..305° ends ~2.2 lower, at +8.6
-                g.DrawArc(&pen, cx - 12 * k, cy + 6.4f * k, 24 * k, 24 * k, 235.0f, 70.0f);
-            }
+            else FillSolid(di->hDC, di->rcItem, kBg);   // file gone since it started
             return TRUE;
         }
         if (((DRAWITEMSTRUCT*)lp)->hwndItem == g_volIcon) {
@@ -4362,6 +4366,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RebuildView();
         ReleaseLib(old);
         SetNowPlaying();
+        UpdatePlayerBar();   // the playing file may be gone
         return 0;
     }
     case WM_APP_META:
@@ -4678,6 +4683,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             // Left / Right skip 5 s wherever the focus is (not while typing), so the seek bar never takes them
             if ((msg.wParam == VK_LEFT || msg.wParam == VK_RIGHT) && focus != g_search && focus != g_renameEdit && !ctrl &&
                 g_engine && g_loaded) { SeekBy(msg.wParam == VK_LEFT ? -5 : 5); continue; }
+            // Up / Down: volume ±5% the same way (the song list no longer moves its selection with them)
+            if ((msg.wParam == VK_UP || msg.wParam == VK_DOWN) && focus != g_search && focus != g_renameEdit && !ctrl) {
+                StepVolume(msg.wParam == VK_UP ? 5 : -5);
+                continue;
+            }
         }
         if (IsDialogMessageW(hwnd, &msg)) continue;
         TranslateMessage(&msg);
