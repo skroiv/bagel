@@ -2169,6 +2169,7 @@ struct PopupItem {
     bool editable = false;  // song row with a drag handle (reorder) and a × on hover (drop it); the caller
                             // reads the edited rows back from g_popItems
     int slide = 0, slideX = 0;   // drawn this many px off its slot; eases to 0 (rows gliding into place)
+    bool title = false;     // header drawn as a section title (bold, bright) over the headers below it
 };
 static std::vector<PopupItem> g_popItems;
 static std::vector<RECT> g_popRects;
@@ -2438,9 +2439,11 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 FillSolid(dc, RECT{ r.left + S(16), y, r.right - S(16), y + std::max(1, S(1)) }, RGB(52, 52, 52));
                 continue;
             }
-            SetTextColor(dc, it.kind != PI_HEADER && it.enabled ? kText : kDim);
+            SetTextColor(dc, it.title || (it.kind != PI_HEADER && it.enabled) ? kText : kDim);
             RECT t = { r.left + padL + indent, r.top, r.right - S(16), r.bottom };
+            if (it.title) SelectObject(dc, g_fontBold);
             DrawTextW(dc, it.text.c_str(), -1, &t, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (it.title) SelectObject(dc, g_font);
             if (it.kind == PI_DROPDOWN) {   // chevron: down when closed, up when open
                 SelectObject(dc, g_fontIcon);
                 SetTextColor(dc, kDim);
@@ -2690,7 +2693,9 @@ static void ShowQueueMenu() {
     EnsureAutoplay();
     bool autoRows = g_autoplay && g_loop != LOOP_LIST && !g_auto.empty();   // a looping list never ends
     std::vector<PopupItem> items;
-    if (!g_queue.empty() || !autoRows) items.push_back({ 0, g_queue.empty() ? L"Queue is empty" : L"Up next", PI_HEADER });
+    items.push_back({ 0, g_queue.empty() && !autoRows ? L"Queue is empty" : L"Next:", PI_HEADER });
+    items.back().title = g_queue.size() || autoRows;   // "Next:" heads both sections below
+    if (!g_queue.empty()) items.push_back({ 0, L"Queued", PI_HEADER });
     for (size_t i = 0; i < g_queue.size() && i < shown; i++) {
         int32_t t = FindTrack(g_queue[i]);
         if (t < 0) continue;   // file gone since it was queued; Next skips it too
@@ -2703,7 +2708,7 @@ static void ShowQueueMenu() {
     if (!g_queue.empty() && autoRows) items.push_back({ 0, L"", PI_SEPARATOR });   // queued | autoplay
     std::vector<std::wstring> autoBefore = g_auto;   // the autoplay row ids index this
     if (autoRows) {
-        items.push_back({ 0, L"Autoplay · when the list ends", PI_HEADER });
+        items.push_back({ 0, L"Autoplay", PI_HEADER });
         for (size_t i = 0; i < g_auto.size(); i++) {   // all kAutoCount picks; the popup scrolls
             int32_t t = FindTrack(g_auto[i]);
             if (t >= 0) items.push_back(SongItem(IDM_AUTO_BASE + (int)i, t));
@@ -2817,8 +2822,8 @@ static void PaintFullView(HDC wdc) {
 
 // Queue panel: "Up next" rows (click plays it now, × while hot removes it), then the autoplay picks
 // (click plays it now), as in the queue popup but without dragging. Scrolls with the wheel.
-enum { QP_HEADER, QP_QUEUED, QP_AUTO };
-struct QpRow { int kind; size_t index; int32_t track; int top, h; };   // header index: 0 queue, 1 autoplay
+enum { QP_HEADER, QP_QUEUED, QP_AUTO, QP_SEP };
+struct QpRow { int kind; size_t index; int32_t track; int top, h; };   // header index: 0 "Next:", 1 queued, 2 autoplay
 static std::vector<QpRow> g_qpRows;
 static int g_qpTotal = 0, g_qpScroll = 0, g_qpHot = -1;
 
@@ -2826,19 +2831,20 @@ static void QpBuild() {
     g_qpRows.clear();
     int y = S(10);
     auto add = [&y](int kind, size_t i, int32_t t) {
-        int h = kind == QP_HEADER ? S(34) : S(52);
+        int h = kind == QP_SEP ? S(17) : kind != QP_HEADER ? S(52) : i == 0 ? S(34) : S(28);
         g_qpRows.push_back({ kind, i, t, y, h });
         y += h;
     };
     bool autoRows = g_autoplay && g_loop != LOOP_LIST && !g_auto.empty();   // a looping list never ends
-    if (!g_queue.empty() || !autoRows) add(QP_HEADER, 0, -1);
+    add(QP_HEADER, 0, -1);
+    if (!g_queue.empty()) add(QP_HEADER, 1, -1);
     for (size_t i = 0; i < g_queue.size(); i++) {
         int32_t t = FindTrack(g_queue[i]);
         if (t >= 0) add(QP_QUEUED, i, t);
     }
     if (autoRows) {
-        if (!g_queue.empty()) y += S(10);
-        add(QP_HEADER, 1, -1);
+        if (!g_queue.empty()) add(QP_SEP, 0, -1);
+        add(QP_HEADER, 2, -1);
         for (size_t i = 0; i < g_auto.size(); i++) {
             int32_t t = FindTrack(g_auto[i]);
             if (t >= 0) add(QP_AUTO, i, t);
@@ -2860,7 +2866,7 @@ static int QpHit(POINT pt) {
     GetClientRect(g_queuePanel, &rc);
     for (size_t i = 0; i < g_qpRows.size(); i++) {
         RECT r = QpRowRect(g_qpRows[i], rc);
-        if (g_qpRows[i].kind != QP_HEADER && PtInRect(&r, pt)) return (int)i;
+        if ((g_qpRows[i].kind == QP_QUEUED || g_qpRows[i].kind == QP_AUTO) && PtInRect(&r, pt)) return (int)i;
     }
     return -1;
 }
@@ -2893,11 +2899,17 @@ static LRESULT CALLBACK QueueProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             const QpRow& row = g_qpRows[i];
             RECT r = QpRowRect(row, rc);
             if (r.bottom <= 0 || r.top >= rc.bottom) continue;
+            if (row.kind == QP_SEP) {   // queued | autoplay
+                int y = (r.top + r.bottom) / 2;
+                FillSolid(dc, RECT{ r.left + S(8), y, r.right - S(8), y + std::max(1, S(1)) }, RGB(52, 52, 52));
+                continue;
+            }
             if (row.kind == QP_HEADER) {
-                SelectObject(dc, g_fontBold);
-                SetTextColor(dc, row.index == 0 && g_queue.empty() ? kDim : kText);
-                const wchar_t* text = row.index == 1 ? L"Next:"
-                                    : g_queue.empty() ? L"Queue is empty" : L"Up next";
+                bool empty = row.index == 0 && g_qpRows.size() == 1;   // nothing queued or coming
+                SelectObject(dc, row.index == 0 ? g_fontBold : g_font);
+                SetTextColor(dc, row.index == 0 && !empty ? kText : kDim);
+                const wchar_t* text = row.index == 1 ? L"Queued" : row.index == 2 ? L"Autoplay"
+                                    : empty ? L"Queue is empty" : L"Next:";
                 RECT t = { r.left + S(8), r.top, r.right - S(8), r.bottom };
                 DrawTextW(dc, text, -1, &t, f | DT_VCENTER);
                 continue;
