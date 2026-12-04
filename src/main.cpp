@@ -1998,10 +1998,10 @@ static LRESULT DrawTrackbar(NMCUSTOMDRAW* cd) {
     if (cd->dwItemSpec == TBCD_THUMB) {
         RECT r = cd->rc, client;
         GetClientRect(cd->hdr.hwndFrom, &client);
-        // a small upright rounded bar, centred on the native thumb and on the channel
+        // a small upright bar, centred on the native thumb and on the channel
         int w = S(6), h = S(16);
         int x = (r.left + r.right - w) / 2, y = (client.bottom - h) / 2;
-        RoundFill(dc, RECT{ x, y, x + w, y + h }, kText, kText, w);
+        FillSolid(dc, RECT{ x, y, x + w, y + h }, kText);   // a plain rectangle, by request
         return CDRF_SKIPDEFAULT;
     }
     return CDRF_DODEFAULT;
@@ -2391,9 +2391,14 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 RECT pill = { r.left + S(4), r.top + S(1), r.right - S(4), r.bottom - S(1) };
                 RoundFill(dc, pill, kButtonHot, kButtonHot, S(10));
             }
-            if (it.checked) {
-                int d = S(6), cx = S(16) + indent, cy = (r.top + r.bottom) / 2;
-                RoundFill(dc, RECT{ cx - d / 2, cy - d / 2, cx - d / 2 + d, cy - d / 2 + d }, kAccent, kAccent, d);
+            if (it.checked) {   // a small accent diamond
+                float rad = S(4) + 0.5f, cx = S(16) + indent + 0.5f, cy = (r.top + r.bottom) / 2 + 0.5f;
+                Gdiplus::Graphics g(dc);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+                Gdiplus::SolidBrush br(Gdiplus::Color(255, GetRValue(kAccent), GetGValue(kAccent), GetBValue(kAccent)));
+                Gdiplus::PointF pts[4] = { { cx, cy - rad }, { cx + rad, cy }, { cx, cy + rad }, { cx - rad, cy } };
+                g.FillPolygon(&br, pts, 4);
             }
             if (it.track >= 0) {   // song row: cover, title over a dim artist line, × while hot
                 bool hot = i == g_popHot;
@@ -3291,6 +3296,7 @@ static void ShowVolume() {
     SetWindowTextW(g_time, buf);
     g_volShowing = true;
     SetTimer(g_hwnd, IDT_VOLPCT, 1500, nullptr);   // restarted by every change
+    if (!g_loaded && g_cur < 0) Relayout();   // no player bar: shown left of the track count
 }
 
 // Up / Down: volume ±5%, from the level rounded to the nearest 5 (47 goes to 50 up, 40 down). Unmutes,
@@ -3502,6 +3508,10 @@ static void Layout(int w, int h) {
     HDWP d = BeginDeferWindowPos(32);
     bool full = g_fullView;   // full view: the library controls are hidden (lib), the queue panel shown
     UINT lib = SWP_NOZORDER | (full ? SWP_HIDEWINDOW : SWP_SHOWWINDOW);
+    // The player bar (now-playing line + controls) only shows once a song is loaded; before that the list
+    // runs to the bottom, and the volume readout (g_time) appears left of the track count instead.
+    bool player = g_loaded || g_cur >= 0;
+    bool volTop = !player && g_volShowing;
     int cogX = w - m - rowH;
     d = DeferWindowPos(d, g_settings, nullptr, cogX, m, rowH, rowH, lib);
     HWND tabs[] = { g_tabSongs, g_tabPlaylists, g_tabAlbums, g_tabArtists };
@@ -3523,8 +3533,22 @@ static void Layout(int w, int h) {
         d = DeferWindowPos(d, tabs[k], nullptr, tx, m + S(3), tabW[k], rowH - S(6), lib);
         tx += tabW[k] + tabGap;
     }
-    int statusX = tx - tabGap + S(8);
-    d = DeferWindowPos(d, g_status, nullptr, statusX, m, std::max(0, cogX - S(12) - statusX), rowH, lib);
+    int statusX = tx - tabGap + S(8), statusR = cogX - S(12);
+    RECT volTopR = {};
+    if (volTop) {   // the count is right-aligned: the readout goes just left of its text
+        wchar_t count[260];
+        int len = GetWindowTextW(g_status, count, 260);
+        HDC sdc = GetDC(g_hwnd);
+        HGDIOBJ sof = SelectObject(sdc, g_font);
+        SIZE sz = {};
+        GetTextExtentPoint32W(sdc, count, len, &sz);
+        SelectObject(sdc, sof);
+        ReleaseDC(g_hwnd, sdc);
+        int volW = S(100), right = std::max(statusX + volW, (int)(statusR - sz.cx - S(12)));
+        volTopR = { right - volW, m + (rowH - S(20)) / 2, right, m + (rowH - S(20)) / 2 + S(20) };
+        statusX = right;
+    }
+    d = DeferWindowPos(d, g_status, nullptr, statusX, m, std::max(0, statusR - statusX), rowH, lib);
     g_searchBox = full ? RECT{} : RECT{ m, m, tabsX - S(8), m + rowH };
     // inside the box: magnifier (painted) | edit | sort button (every tab; not in a playlist)
     int editH = S(20), iconArea = S(34), sortSz = S(28);
@@ -3567,9 +3591,6 @@ static void Layout(int w, int h) {
     // rename box sits over the heading; StartRename/EndRename handle showing it
     d = DeferWindowPos(d, g_renameEdit, nullptr, titleX, barY + (barH - S(26)) / 2, renameW, S(26), SWP_NOZORDER);
 
-    // The player bar (now-playing line + controls) only shows once a song is loaded; before that the list
-    // runs to the bottom.
-    bool player = g_loaded || g_cur >= 0;
     UINT bar = SWP_NOZORDER | (player ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
     int ctrlY = h - m - btnH;
     int npY = ctrlY - S(8) - S(20);
@@ -3595,7 +3616,8 @@ static void Layout(int w, int h) {
     int timeW = S(120), coverSz = ctrlY + btnH - npY, leftX = full ? m : m + coverSz + S(12);   // cover: now-playing line + controls
     d = DeferWindowPos(d, g_npCover, nullptr, m, npY, coverSz, coverSz, show(player && !full));
     d = DeferWindowPos(d, g_nowPlaying, nullptr, leftX + S(4), npY, barR - timeW - S(4) - leftX - S(4), S(20), show(player && !full));
-    d = DeferWindowPos(d, g_time, nullptr, barR - timeW, npY, timeW, S(20), bar);
+    if (player) d = DeferWindowPos(d, g_time, nullptr, barR - timeW, npY, timeW, S(20), bar);
+    else d = DeferWindowPos(d, g_time, nullptr, volTopR.left, volTopR.top, volTopR.right - volTopR.left, S(20), show(volTop && !full));
     if (full) {
         int top = m + barH + S(12), bottom = npY - S(16), titleH = S(36), subH = S(24);
         int leftW = barR - m, textH = titleH + subH + S(10);
@@ -4317,7 +4339,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         else if (wp == IDT_SEARCH) { KillTimer(hwnd, IDT_SEARCH); RebuildView(); }
-        else if (wp == IDT_VOLPCT) { KillTimer(hwnd, IDT_VOLPCT); g_volShowing = false; UpdatePosition(); }
+        else if (wp == IDT_VOLPCT) {
+            KillTimer(hwnd, IDT_VOLPCT);
+            g_volShowing = false;
+            UpdatePosition();
+            if (!g_loaded && g_cur < 0) Relayout();   // hide it from beside the track count
+        }
         else if (wp == IDT_SLEEP) {   // sleep timer ran out: pause
             KillTimer(hwnd, IDT_SLEEP);
             g_sleepMin = 0;
