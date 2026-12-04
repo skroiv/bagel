@@ -3716,7 +3716,10 @@ static LRESULT CALLBACK ListProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PT
                 hi.pt = pt;
                 row = ListView_HitTest(h, &hi);
             }
-            if (g_hotRow < 0) { TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 }; TrackMouseEvent(&t); }
+            // re-armed on every move: a click runs the list's drag-detect loop, which ends our leave tracking,
+            // and the clicked row then stayed highlighted after the pointer left the list
+            TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 };
+            TrackMouseEvent(&t);
         }
         if (row != g_hotRow) {
             int old = g_hotRow;
