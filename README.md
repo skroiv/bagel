@@ -17,6 +17,8 @@ A lightweight music player for Windows. Native Win32 and Media Foundation in a s
 - **Search and sort** on every tab: songs by title, artist, album, year, length or recently added; albums, artists and playlists by name, year or recently added.
 - **Playlists**: create, rename, reorder and delete.
 - **Queue**: "Add to queue" from any song; drag to reorder.
+- **Now playing view**: click the song's name for a big cover with the controls and the queue beside it; click the cover to open its album.
+- **Keys**: Space or K to play/pause, Left/Right to skip back/forward 5 seconds.
 - **Loop** (track or list), **sleep timer** and **autoplay**, which keeps playing similar songs when the list runs out.
 - **Media keys**, a dark UI, and per-monitor DPI scaling.
 

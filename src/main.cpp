@@ -732,6 +732,11 @@ static HWND g_scroll;               // slim scroll bar drawn over the list's (cl
 static HWND g_hotButton;            // owner-drawn button under the mouse
 static int g_hotRow = -1;           // list row under the mouse
 static RECT g_searchBox;            // rounded frame painted around the borderless search edit
+// Full view (clicking the now-playing title): big cover, title and artist painted by the main
+// window over the controls, and the queue in its own panel on the right (QueueProc).
+static bool g_fullView = false;
+static HWND g_queuePanel;
+static RECT g_fullCover, g_fullTitle, g_fullSub, g_fullArea;   // g_fullArea: the three together
 static HFONT g_font, g_fontBold, g_fontTitle, g_fontIcon, g_fontIconLarge, g_fontIconBig;
 static std::wstring g_settingsPath;
 
@@ -1163,8 +1168,20 @@ static void UpdatePosition() {
     }
 }
 
+// Left / Right: back or forward `by` seconds. Held keys repeat from the pending target, not the
+// engine's settling time, so each press counts.
+static void SeekBy(double by) {
+    if (!g_engine || !g_loaded || g_dragging) return;
+    double dur = g_engine->GetDuration();
+    if (!(dur > 0 && dur < 1e7)) return;
+    double from = g_seekTarget >= 0 ? g_seekTarget : g_engine->GetCurrentTime();
+    SeekTo(std::clamp(from + by, 0.0, dur));
+    UpdatePosition();
+}
+
 // The now-playing line is owner-drawn (DrawNowPlaying): bold title, then the artist in the dim regular font.
 static std::wstring g_npTitle, g_npSub;
+static void RefreshQueuePanel();
 
 static void SetNowPlaying() {
     wchar_t title[260] = L"", sub[260] = L"", buf[600];
@@ -1180,6 +1197,7 @@ static void SetNowPlaying() {
     SetWindowTextW(g_nowPlaying, buf);   // still the control's text, for screen readers
     InvalidateRect(g_nowPlaying, nullptr, FALSE);
     InvalidateRect(g_npCover, nullptr, FALSE);
+    if (g_fullView) { InvalidateRect(g_hwnd, &g_fullArea, FALSE); RefreshQueuePanel(); }
     if (title[0]) swprintf(buf, 600, L"%s - %s", title, kAppName);
     SetWindowTextW(g_hwnd, title[0] ? buf : kAppName);
 }
@@ -1983,7 +2001,7 @@ static LRESULT DrawTrackbar(NMCUSTOMDRAW* cd) {
     return CDRF_DODEFAULT;
 }
 
-// Cover art (or a note placeholder) in `box`, with smooth rounded corners blended into `bg`.
+// Cover art (or a note placeholder) in `box`; `radius` > 0 rounds its corners into `bg` (artist circles).
 static void DrawCover(HDC dc, const RECT& box, uint32_t track, bool big, int radius, COLORREF bg) {
     uint32_t key = track * 2 + (big ? 1 : 0);
     Thumb* th = FindThumb(key);
@@ -2025,7 +2043,7 @@ static void DrawThumb(HDC dc, int item, COLORREF bg) {
     if (!ListView_GetItemRect(g_list, item, &icon, LVIR_ICON)) return;
     int sz = ThumbSize();
     int x = icon.left + S(4), y = (icon.top + icon.bottom - sz) / 2;
-    DrawCover(dc, RECT{ x, y, x + sz, y + sz }, g_view[item], false, S(10), bg);
+    DrawCover(dc, RECT{ x, y, x + sz, y + sz }, g_view[item], false, 0, bg);
 }
 
 // Library grid cell: cover with two lines of text underneath. `cell` is the hover/selection
@@ -2060,7 +2078,7 @@ static int GridAt(POINT pt) {
     return -1;
 }
 
-// Album: rounded-square cover, name, artist. Artist: round picture (their first album's cover),
+// Album: square cover, name, artist. Artist: round picture (their first album's cover),
 // name, album count; text centred under the circle.
 static void DrawGridCell(HDC dc, int item, bool selected, bool hot) {
     RECT cell, cover;
@@ -2095,9 +2113,9 @@ static void DrawGridCell(HDC dc, int item, bool selected, bool hot) {
     if (bg != kBg) RoundFill(dc, cell, bg, bg, S(16));
     int sz = cover.right - cover.left;
     if (coverTrack >= 0) {
-        DrawCover(dc, cover, (uint32_t)coverTrack, true, artist ? sz : S(14), bg);
+        DrawCover(dc, cover, (uint32_t)coverTrack, true, artist ? sz : 0, bg);
     } else {
-        RoundFill(dc, cover, kEditBg, kEditBg, S(14));
+        FillSolid(dc, cover, kEditBg);
         HGDIOBJ og = SelectObject(dc, g_fontIconBig);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, kDim);
@@ -2381,7 +2399,7 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     DrawTextW(dc, L"", 1, &hr, DT_VCENTER | DT_SINGLELINE | DT_CENTER);
                     SelectObject(dc, g_font);
                 }
-                DrawCover(dc, RECT{ x, y, x + sz, y + sz }, (uint32_t)it.track, false, S(8), hot ? kButtonHot : kEditBg);
+                DrawCover(dc, RECT{ x, y, x + sz, y + sz }, (uint32_t)it.track, false, 0, hot ? kButtonHot : kEditBg);
                 // text stops before the handle, and before the × too while it shows
                 int right = r.right - (!it.editable ? S(16) : hot ? S(72) : S(44)), mid = (r.top + r.bottom) / 2;
                 RECT t1 = { x + sz + S(12), r.top + S(5), right, mid + S(1) };
@@ -2690,6 +2708,274 @@ static void ShowQueueMenu() {
     else if (pick >= IDM_AUTO_BASE && pick - IDM_AUTO_BASE < (int)autoBefore.size()) PlayAutoplay(&autoBefore[pick - IDM_AUTO_BASE]);
 }
 
+// ---- full view ----
+// The big cover is loaded at full size by ThumbThread under its own key (kFullArtFlag | track), kept in
+// one slot outside the thumbnail cache and dropped when the track changes or the view closes. Until it
+// arrives the grid-sized thumbnail is stretched up.
+static const uint32_t kFullArtFlag = 0x80000000u;
+static HBITMAP g_fullArt;
+static int32_t g_fullArtTrack = -1;
+static LONG g_fullArtGen = -1;
+
+static void DropFullArt() {
+    if (g_fullArt) DeleteObject(g_fullArt);
+    g_fullArt = nullptr;
+    g_fullArtTrack = -1;
+}
+
+static void RequestFullArt() {
+    if (g_cur < 0 || (g_fullArtTrack == g_cur && g_fullArtGen == g_libGen)) return;
+    DropFullArt();
+    g_fullArtTrack = g_cur;
+    g_fullArtGen = g_libGen;
+    EnterCriticalSection(&g_thumbLock);
+    g_thumbQueue.push_back({ kFullArtFlag | (uint32_t)g_cur, g_libGen, S(640), g_lib->Path(g_cur) });   // last in: served first
+    LeaveCriticalSection(&g_thumbLock);
+    SetEvent(g_thumbWake);
+}
+
+// `bmp` scaled (up or down) to fit `box`, centred, aspect kept.
+static void StretchFit(HDC dc, const RECT& box, HBITMAP bmp) {
+    BITMAP bm;
+    if (!GetObjectW(bmp, sizeof(bm), &bm)) return;
+    int bw = bm.bmWidth, bh = abs(bm.bmHeight), bx = box.right - box.left, by = box.bottom - box.top;
+    if (bw <= 0 || bh <= 0) return;
+    int w = bx, h = MulDiv(bh, bx, bw);
+    if (h > by) { h = by; w = MulDiv(bw, by, bh); }
+    HDC mem = CreateCompatibleDC(dc);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    int om = SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, nullptr);
+    StretchBlt(dc, box.left + (bx - w) / 2, box.top + (by - h) / 2, w, h, mem, 0, 0, bw, bh, SRCCOPY);
+    SetStretchBltMode(dc, om);
+    SelectObject(mem, old);
+    DeleteDC(mem);
+}
+
+// The main window's part of the full view: cover, then the title and a dim artist line under it.
+static void PaintFullView(HDC wdc) {
+    RECT a = g_fullArea;
+    int aw = a.right - a.left, ah = a.bottom - a.top;
+    if (aw <= 0 || ah <= 0) return;
+    HDC dc = CreateCompatibleDC(wdc);   // drawn off-screen: the cover would flash through the background fill
+    HBITMAP bmp = CreateCompatibleBitmap(wdc, aw, ah);
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    SetViewportOrgEx(dc, -a.left, -a.top, nullptr);
+    FillSolid(dc, a, kBg);
+    HBITMAP art = nullptr;
+    if (g_cur >= 0) {
+        RequestFullArt();
+        if (g_fullArt && g_fullArtTrack == g_cur) art = g_fullArt;
+        else {
+            Thumb* th = FindThumb((uint32_t)g_cur * 2 + 1);
+            if (!th) RequestThumb((uint32_t)g_cur * 2 + 1);
+            else art = th->bmp;
+        }
+    }
+    if (art) StretchFit(dc, g_fullCover, art);
+    else {   // no art (or nothing playing): a note on a dark square
+        FillSolid(dc, g_fullCover, kEditBg);
+        HGDIOBJ of = SelectObject(dc, g_fontIconBig);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, kDim);
+        RECT b = g_fullCover;
+        DrawTextW(dc, L"", -1, &b, DT_CENTER | DT_VCENTER | DT_SINGLELINE);   // MDL2 Audio (note)
+        SelectObject(dc, of);
+    }
+    SetBkMode(dc, TRANSPARENT);
+    UINT f = DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_VCENTER;
+    HGDIOBJ of = SelectObject(dc, g_fontTitle);
+    SetTextColor(dc, kText);
+    RECT t = g_fullTitle;
+    DrawTextW(dc, g_npTitle.empty() ? L"Nothing playing." : g_npTitle.c_str(), -1, &t, f);
+    SelectObject(dc, g_font);
+    SetTextColor(dc, kDim);
+    t = g_fullSub;
+    DrawTextW(dc, g_npSub.c_str(), -1, &t, f);
+    SelectObject(dc, of);
+    SetViewportOrgEx(dc, 0, 0, nullptr);
+    BitBlt(wdc, a.left, a.top, aw, ah, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+}
+
+// Queue panel: "Up next" rows (click plays it now, × while hot removes it), then the autoplay picks
+// (click plays it now), as in the queue popup but without dragging. Scrolls with the wheel.
+enum { QP_HEADER, QP_QUEUED, QP_AUTO };
+struct QpRow { int kind; size_t index; int32_t track; int top, h; };   // header index: 0 queue, 1 autoplay
+static std::vector<QpRow> g_qpRows;
+static int g_qpTotal = 0, g_qpScroll = 0, g_qpHot = -1;
+
+static void QpBuild() {
+    g_qpRows.clear();
+    int y = S(10);
+    auto add = [&y](int kind, size_t i, int32_t t) {
+        int h = kind == QP_HEADER ? S(34) : S(52);
+        g_qpRows.push_back({ kind, i, t, y, h });
+        y += h;
+    };
+    bool autoRows = g_autoplay && g_loop != LOOP_LIST && !g_auto.empty();   // a looping list never ends
+    if (!g_queue.empty() || !autoRows) add(QP_HEADER, 0, -1);
+    for (size_t i = 0; i < g_queue.size(); i++) {
+        int32_t t = FindTrack(g_queue[i]);
+        if (t >= 0) add(QP_QUEUED, i, t);
+    }
+    if (autoRows) {
+        if (!g_queue.empty()) y += S(10);
+        add(QP_HEADER, 1, -1);
+        for (size_t i = 0; i < g_auto.size(); i++) {
+            int32_t t = FindTrack(g_auto[i]);
+            if (t >= 0) add(QP_AUTO, i, t);
+        }
+    }
+    g_qpTotal = y + S(10);
+    RECT rc;
+    GetClientRect(g_queuePanel, &rc);
+    g_qpScroll = std::clamp(g_qpScroll, 0, std::max(0, g_qpTotal - (int)rc.bottom));
+}
+
+static RECT QpRowRect(const QpRow& row, const RECT& rc) {
+    return RECT{ S(8), row.top - g_qpScroll, rc.right - S(8), row.top - g_qpScroll + row.h };
+}
+static RECT QpRemoveRect(const RECT& r) { return RECT{ r.right - S(40), r.top, r.right - S(8), r.bottom }; }
+
+static int QpHit(POINT pt) {
+    RECT rc;
+    GetClientRect(g_queuePanel, &rc);
+    for (size_t i = 0; i < g_qpRows.size(); i++) {
+        RECT r = QpRowRect(g_qpRows[i], rc);
+        if (g_qpRows[i].kind != QP_HEADER && PtInRect(&r, pt)) return (int)i;
+    }
+    return -1;
+}
+
+static void RefreshQueuePanel() {
+    if (!g_fullView) return;
+    EnsureAutoplay();
+    g_qpHot = -1;
+    InvalidateRect(g_queuePanel, nullptr, FALSE);
+}
+
+static LRESULT CALLBACK QueueProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC wdc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        HDC dc = CreateCompatibleDC(wdc);
+        HBITMAP bmp = CreateCompatibleBitmap(wdc, rc.right, rc.bottom);
+        HGDIOBJ oldBmp = SelectObject(dc, bmp);
+        FillSolid(dc, rc, kBg);
+        RoundFill(dc, rc, kEditBg, kEditBg, S(16));
+        QpBuild();
+        IntersectClipRect(dc, 0, S(6), rc.right, rc.bottom - S(6));   // rows scroll under the rounded ends
+        SetBkMode(dc, TRANSPARENT);
+        HGDIOBJ of = SelectObject(dc, g_font);
+        UINT f = DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+        for (size_t i = 0; i < g_qpRows.size(); i++) {
+            const QpRow& row = g_qpRows[i];
+            RECT r = QpRowRect(row, rc);
+            if (r.bottom <= 0 || r.top >= rc.bottom) continue;
+            if (row.kind == QP_HEADER) {
+                SelectObject(dc, g_fontBold);
+                SetTextColor(dc, row.index == 0 && g_queue.empty() ? kDim : kText);
+                const wchar_t* text = row.index == 1 ? L"Autoplay · when the list ends"
+                                    : g_queue.empty() ? L"Queue is empty" : L"Up next";
+                RECT t = { r.left + S(8), r.top, r.right - S(8), r.bottom };
+                DrawTextW(dc, text, -1, &t, f | DT_VCENTER);
+                continue;
+            }
+            bool hot = (int)i == g_qpHot;
+            COLORREF bg = hot ? kButtonHot : kEditBg;
+            if (hot) RoundFill(dc, r, bg, bg, S(10));
+            int sz = S(40), x = r.left + S(8), y = (r.top + r.bottom - sz) / 2;
+            DrawCover(dc, RECT{ x, y, x + sz, y + sz }, (uint32_t)row.track, false, 0, bg);
+            bool removable = hot && row.kind == QP_QUEUED;
+            int right = r.right - (removable ? S(44) : S(10)), mid = (r.top + r.bottom) / 2;
+            wchar_t buf[260];
+            RECT t1 = { x + sz + S(12), r.top + S(5), right, mid + S(1) };
+            RECT t2 = { t1.left, mid + S(1), right, r.bottom - S(5) };
+            SelectObject(dc, g_font);
+            SetTextColor(dc, kText);
+            DisplayTitle(row.track, buf, 260);
+            DrawTextW(dc, buf, -1, &t1, f | DT_BOTTOM);
+            SetTextColor(dc, kDim);
+            DisplaySub(row.track, buf, 260);
+            DrawTextW(dc, buf, -1, &t2, f | DT_TOP);
+            if (removable) {
+                RECT xr = QpRemoveRect(r);
+                SelectObject(dc, g_fontIcon);
+                DrawTextW(dc, L"", 1, &xr, DT_VCENTER | DT_SINGLELINE | DT_CENTER);   // MDL2 Cancel
+            }
+        }
+        SelectClipRgn(dc, nullptr);
+        if (g_qpTotal > rc.bottom) {   // slim scroll thumb
+            int track = rc.bottom - 2 * S(10), th = std::max(S(32), MulDiv(track, rc.bottom, g_qpTotal));
+            int ty = S(10) + MulDiv(track - th, g_qpScroll, g_qpTotal - rc.bottom), w = S(4);
+            RoundFill(dc, RECT{ rc.right - S(4) - w, ty, rc.right - S(4), ty + th }, kTrack, kTrack, w);
+        }
+        SelectObject(dc, of);
+        BitBlt(wdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, oldBmp);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_MOUSEMOVE: {
+        TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 };
+        TrackMouseEvent(&t);
+        int hit = QpHit(POINT{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) });
+        if (hit != g_qpHot) { g_qpHot = hit; InvalidateRect(h, nullptr, FALSE); }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (g_qpHot >= 0) { g_qpHot = -1; InvalidateRect(h, nullptr, FALSE); }
+        return 0;
+    case WM_LBUTTONDOWN: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int hit = QpHit(pt);
+        if (hit < 0) return 0;
+        QpRow row = g_qpRows[hit];
+        RECT rc;
+        GetClientRect(h, &rc);
+        RECT xr = QpRemoveRect(QpRowRect(row, rc));
+        if (row.kind == QP_QUEUED && PtInRect(&xr, pt)) {
+            if (row.index < g_queue.size()) g_queue.erase(g_queue.begin() + row.index);
+            RefreshQueuePanel();
+        } else if (row.kind == QP_QUEUED) {
+            PlayQueued(row.index);
+        } else if (row.index < g_auto.size()) {
+            std::wstring path = g_auto[row.index];
+            PlayAutoplay(&path);
+        }
+        return 0;
+    }
+    case WM_MOUSEWHEEL:
+        g_qpScroll -= MulDiv(GET_WHEEL_DELTA_WPARAM(wp), S(52) * 3, WHEEL_DELTA);
+        QpBuild();   // clamps
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void SetFullView(bool on) {
+    if (on == g_fullView || (on && g_cur < 0)) return;
+    g_fullView = on;
+    g_qpScroll = 0;
+    g_qpHot = -1;
+    if (on) EnsureAutoplay();
+    else DropFullArt();
+    SetFocus(on ? g_hwnd : g_list);   // the list is hidden in the full view
+    Relayout();
+    InvalidateRect(g_hwnd, nullptr, TRUE);
+}
+
 static void OpenDetail(int kind, int index);
 
 // Index in g_albums of the playing song's album (rebuilt first), or -1 when its tags aren't read yet.
@@ -2702,7 +2988,7 @@ static int CurrentAlbum() {
     return -1;
 }
 
-// Clicking the now-playing cover: the playing song's album page; Back then returns to the Albums tab.
+// Clicking the now-playing cover, or the ⋯ menu's "Album": the playing song's album page; Back then returns to the Albums tab.
 static void OpenCurrentAlbum() {
     int al = CurrentAlbum();
     if (al < 0) return;
@@ -2736,7 +3022,7 @@ static void ApplyLoop() {
 }
 
 static void ShowMoreMenu() {
-    enum { MORE_AUTOPLAY = 10, MORE_ARTIST = 11, MORE_SLEEP = 20, MORE_SLEEP_END = 99 };
+    enum { MORE_AUTOPLAY = 10, MORE_ARTIST = 11, MORE_ALBUM = 12, MORE_SLEEP = 20, MORE_SLEEP_END = 99 };
     static const int kSleepChoices[] = { 5, 15, 30, 45, 60 };
     std::wstring sleepLabel = L"Sleep timer";
     if (g_sleepMin == kSleepEndOfTrack) sleepLabel += L" · end of track";
@@ -2747,6 +3033,7 @@ static void ShowMoreMenu() {
     }
     std::vector<PopupItem> items = {
         { MORE_ARTIST, L"Artist", PI_ITEM, false, g_cur >= 0 && MetaOf((uint32_t)g_cur) != nullptr },
+        { MORE_ALBUM, L"Album", PI_ITEM, false, g_cur >= 0 && MetaOf((uint32_t)g_cur) != nullptr },
         { 0, L"Loop", PI_DROPDOWN, g_loop != LOOP_OFF },
         { LOOP_TRACK, L"Current track", PI_ITEM, g_loop == LOOP_TRACK, true, true },
         { LOOP_LIST, L"Current playlist", PI_ITEM, g_loop == LOOP_LIST, true, true },
@@ -2769,6 +3056,8 @@ static void ShowMoreMenu() {
         ApplyLoop();
     } else if (pick == MORE_ARTIST) {
         OpenCurrentArtist();
+    } else if (pick == MORE_ALBUM) {
+        OpenCurrentAlbum();
     } else if (pick == MORE_AUTOPLAY) {
         g_autoplay = !g_autoplay;
         g_autoActive = false;
@@ -3056,6 +3345,7 @@ static void SetLibTab(int tab) {
 
 // Shows one album / artist / playlist's tracks, with the back button and its name as the heading.
 static void OpenDetail(int kind, int index) {
+    SetFullView(false);   // Artist / Album from the ⋯ menu
     SetLibraryMode(false);
     g_openKind = kind;
     g_openIndex = index;
@@ -3191,9 +3481,11 @@ static void Layout(int w, int h) {
     // top row: [search box][Songs][Playlists][Albums][Artists][track count][cog]
     // The tabs sit at a fixed place: the count gets a fixed reserve (S(240), right-aligned, ellipsized past
     // it), so a count of another width on another tab doesn't shift them.
-    HDWP d = BeginDeferWindowPos(30);
+    HDWP d = BeginDeferWindowPos(32);
+    bool full = g_fullView;   // full view: the library controls are hidden (lib), the queue panel shown
+    UINT lib = SWP_NOZORDER | (full ? SWP_HIDEWINDOW : SWP_SHOWWINDOW);
     int cogX = w - m - rowH;
-    d = DeferWindowPos(d, g_settings, nullptr, cogX, m, rowH, rowH, SWP_NOZORDER);
+    d = DeferWindowPos(d, g_settings, nullptr, cogX, m, rowH, rowH, lib);
     HWND tabs[] = { g_tabSongs, g_tabPlaylists, g_tabAlbums, g_tabArtists };
     int tabW[4], tabGap = S(2), tabsW = 3 * tabGap;
     HDC tdc = GetDC(g_hwnd);
@@ -3210,29 +3502,30 @@ static void Layout(int w, int h) {
     ReleaseDC(g_hwnd, tdc);
     int tabsX = std::max(m + S(128), cogX - S(12) - S(240) - S(8) - tabsW), tx = tabsX;
     for (int k = 0; k < 4; k++) {
-        d = DeferWindowPos(d, tabs[k], nullptr, tx, m + S(3), tabW[k], rowH - S(6), SWP_NOZORDER);
+        d = DeferWindowPos(d, tabs[k], nullptr, tx, m + S(3), tabW[k], rowH - S(6), lib);
         tx += tabW[k] + tabGap;
     }
     int statusX = tx - tabGap + S(8);
-    d = DeferWindowPos(d, g_status, nullptr, statusX, m, std::max(0, cogX - S(12) - statusX), rowH, SWP_NOZORDER);
-    g_searchBox = { m, m, tabsX - S(8), m + rowH };
+    d = DeferWindowPos(d, g_status, nullptr, statusX, m, std::max(0, cogX - S(12) - statusX), rowH, lib);
+    g_searchBox = full ? RECT{} : RECT{ m, m, tabsX - S(8), m + rowH };
     // inside the box: magnifier (painted) | edit | sort button (every tab; not in a playlist)
     int editH = S(20), iconArea = S(34), sortSz = S(28);
-    bool sortShown = g_openKind != OPEN_PLAYLIST;   // an open playlist keeps its own order
-    int sortX = g_searchBox.right - S(4) - sortSz;
+    bool sortShown = g_openKind != OPEN_PLAYLIST && !full;   // an open playlist keeps its own order
+    int sortX = tabsX - S(8) - S(4) - sortSz;
     d = DeferWindowPos(d, g_sortBtn, nullptr, sortX, m + (rowH - sortSz) / 2, sortSz, sortSz,
                        SWP_NOZORDER | (sortShown ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
-    int editRight = sortShown ? sortX - S(4) : g_searchBox.right - S(12);
+    int editRight = sortShown || full ? sortX - S(4) : tabsX - S(8) - S(12);
     d = DeferWindowPos(d, g_search, nullptr, m + iconArea, m + (rowH - editH) / 2,
-                       std::max(S(20), editRight - m - iconArea), editH, SWP_NOZORDER);
+                       std::max(S(20), editRight - m - iconArea), editH, lib);
 
     // second row, only inside an album/artist/playlist: [<-] title [play][shuffle]
     // The heading is sized to its text so the buttons follow right after it; a long one ellipsizes,
     // leaving the buttons room at the right (S(12): clear of the scroll gutter).
-    bool detail = g_openKind != OPEN_NONE;
+    // In the full view only the back button shows, at the top left.
+    bool detail = g_openKind != OPEN_NONE, detailRow = detail && !full;
     int barY = m + rowH + S(8), barH = S(32);
     auto show = [](bool on) { return (UINT)(SWP_NOZORDER | (on ? SWP_SHOWWINDOW : SWP_HIDEWINDOW)); };
-    d = DeferWindowPos(d, g_back, nullptr, m, barY, barH, barH, show(detail));
+    d = DeferWindowPos(d, g_back, nullptr, m, full ? m : barY, barH, barH, show(detailRow || full));
     int titleX = m + barH + S(10), btnsW = 2 * barH + S(4);
     int titleMax = std::max(0, w - m - S(12) - btnsW - S(12) - titleX);
     int renameW = std::min(titleMax, S(360));
@@ -3250,9 +3543,9 @@ static void Layout(int w, int h) {
     }
     int titleW = std::min(titleMax, g_renaming ? renameW : textW);
     int playX = titleX + titleW + S(12), shufX = playX + barH + S(4);
-    d = DeferWindowPos(d, g_playAll, nullptr, playX, barY, barH, barH, show(detail));
-    d = DeferWindowPos(d, g_shuffleBtn, nullptr, shufX, barY, barH, barH, show(detail));
-    d = DeferWindowPos(d, g_detailTitle, nullptr, titleX, barY, std::min(titleMax, textW), barH, show(detail && !g_renaming));
+    d = DeferWindowPos(d, g_playAll, nullptr, playX, barY, barH, barH, show(detailRow));
+    d = DeferWindowPos(d, g_shuffleBtn, nullptr, shufX, barY, barH, barH, show(detailRow));
+    d = DeferWindowPos(d, g_detailTitle, nullptr, titleX, barY, std::min(titleMax, textW), barH, show(detailRow && !g_renaming));
     // rename box sits over the heading; StartRename/EndRename handle showing it
     d = DeferWindowPos(d, g_renameEdit, nullptr, titleX, barY + (barH - S(26)) / 2, renameW, S(26), SWP_NOZORDER);
 
@@ -3264,13 +3557,35 @@ static void Layout(int w, int h) {
     int listH = std::max(0, npY - S(8) - listY);
     int gutter = S(12), sbw = GetSystemMetricsForDpi(SM_CXVSCROLL, g_dpi);
     int visW = std::max(S(100), w - 2 * m - gutter);
-    d = DeferWindowPos(d, g_list, nullptr, m, listY, visW + sbw, listH, SWP_NOZORDER);
-    d = DeferWindowPos(d, g_scroll, nullptr, m + visW, listY, gutter, listH, SWP_NOZORDER);
+    d = DeferWindowPos(d, g_list, nullptr, m, listY, visW + sbw, listH, lib);
+    d = DeferWindowPos(d, g_scroll, nullptr, m + visW, listY, gutter, listH, lib);
 
-    int timeW = S(120), coverSz = ctrlY + btnH - npY, leftX = m + coverSz + S(12);   // cover: now-playing line + controls
-    d = DeferWindowPos(d, g_npCover, nullptr, m, npY, coverSz, coverSz, SWP_NOZORDER);
-    d = DeferWindowPos(d, g_nowPlaying, nullptr, leftX + S(4), npY, w - m - timeW - S(4) - leftX - S(4), S(20), SWP_NOZORDER);
-    d = DeferWindowPos(d, g_time, nullptr, w - m - timeW, npY, timeW, S(20), SWP_NOZORDER);
+    // Full view: the queue panel takes the right side, top to bottom; the controls row runs along the
+    // bottom of what's left (barR), and the cover with title and artist fills the space above it.
+    // The controls need about S(470); in a window too narrow for that plus a S(220) panel, the panel
+    // goes (the queue button still opens the queue).
+    int panelW = std::min(S(400), w * 36 / 100);
+    panelW = std::min(panelW, w - 2 * m - S(16) - S(470));
+    bool panel = full && panelW >= S(220);
+    int panelX = w - m - panelW;
+    d = DeferWindowPos(d, g_queuePanel, nullptr, panelX, m, std::max(0, panelW), std::max(0, h - 2 * m), show(panel));
+    int barR = panel ? panelX - S(16) : w - m;
+    int timeW = S(120), coverSz = ctrlY + btnH - npY, leftX = full ? m : m + coverSz + S(12);   // cover: now-playing line + controls
+    d = DeferWindowPos(d, g_npCover, nullptr, m, npY, coverSz, coverSz, lib);
+    d = DeferWindowPos(d, g_nowPlaying, nullptr, leftX + S(4), npY, barR - timeW - S(4) - leftX - S(4), S(20), lib);
+    d = DeferWindowPos(d, g_time, nullptr, barR - timeW, npY, timeW, S(20), SWP_NOZORDER);
+    if (full) {
+        int top = m + barH + S(12), bottom = npY - S(16), titleH = S(36), subH = S(24);
+        int leftW = barR - m, textH = titleH + subH + S(10);
+        int sz = std::max(0, std::min(leftW, bottom - top - textH));
+        int y = top + std::max(0, (bottom - top - sz - textH) / 2), x = m + (leftW - sz) / 2;
+        g_fullCover = { x, y, x + sz, y + sz };
+        g_fullTitle = { m, y + sz + S(10), barR, y + sz + S(10) + titleH };
+        g_fullSub = { m, g_fullTitle.bottom, barR, g_fullTitle.bottom + subH };
+        g_fullArea = { m, y, barR, g_fullSub.bottom };
+    } else {
+        g_fullCover = g_fullTitle = g_fullSub = g_fullArea = RECT{};
+    }
 
     int x = leftX;
     HWND tb[] = { g_prev, g_play, g_next };
@@ -3278,12 +3593,12 @@ static void Layout(int w, int h) {
     for (HWND b : tb) { d = DeferWindowPos(d, b, nullptr, x, ctrlY + (btnH - tpH) / 2, tpH, tpH, SWP_NOZORDER); x += tpH + S(4); }
     x += S(10);
     // right end: [speaker][volume][queue][...]
-    int volW = S(110), iconW = S(28), moreW = S(30), volX = w - m - 2 * moreW - S(6) - volW;
-    d = DeferWindowPos(d, g_queueBtn, nullptr, w - m - 2 * moreW - S(2), ctrlY + (btnH - moreW) / 2 + S(1), moreW, moreW, SWP_NOZORDER);   // +S(1): its glyph sits 1 px high
+    int volW = S(110), iconW = S(28), moreW = S(30), volX = barR - 2 * moreW - S(6) - volW;
+    d = DeferWindowPos(d, g_queueBtn, nullptr, barR - 2 * moreW - S(2), ctrlY + (btnH - moreW) / 2 + S(1), moreW, moreW, SWP_NOZORDER);   // +S(1): its glyph sits 1 px high
     d = DeferWindowPos(d, g_seek, nullptr, x, ctrlY + S(4), std::max(S(40), volX - iconW - S(12) - x), btnH - S(8), SWP_NOZORDER);
     d = DeferWindowPos(d, g_volIcon, nullptr, volX - iconW, ctrlY, iconW, btnH, SWP_NOZORDER);
     d = DeferWindowPos(d, g_vol, nullptr, volX, ctrlY + S(4), volW, btnH - S(8), SWP_NOZORDER);
-    d = DeferWindowPos(d, g_more, nullptr, w - m - moreW, ctrlY + (btnH - moreW) / 2, moreW, moreW, SWP_NOZORDER);
+    d = DeferWindowPos(d, g_more, nullptr, barR - moreW, ctrlY + (btnH - moreW) / 2, moreW, moreW, SWP_NOZORDER);
     EndDeferWindowPos(d);
     SetWindowRgn(g_list, CreateRectRgn(0, 0, visW, listH), TRUE);   // the system owns the region afterwards
 
@@ -3515,7 +3830,7 @@ static void CreateControls() {
     col.pszText = (LPWSTR)L"Length"; col.cx = S(72);  ListView_InsertColumn(g_list, 4, &col);
     ApplyRowHeight();
 
-    g_nowPlaying = MakeChild(WC_STATICW, L"", SS_OWNERDRAW | SS_NOPREFIX, IDC_NOWPLAYING);   // DrawNowPlaying
+    g_nowPlaying = MakeChild(WC_STATICW, L"", SS_OWNERDRAW | SS_NOPREFIX | SS_NOTIFY, IDC_NOWPLAYING);   // DrawNowPlaying; click: full view
     g_time = MakeChild(WC_STATICW, L"0:00 / 0:00", SS_RIGHT, IDC_TIME);
     g_npCover = MakeChild(WC_STATICW, L"", SS_OWNERDRAW | SS_NOTIFY, IDC_NPCOVER);   // drawn in WM_DRAWITEM; click: album
 
@@ -3553,6 +3868,8 @@ static void CreateControls() {
     ListView_SetTextColor(g_list, kText);
     SetWindowSubclass(g_list, ListProc, 1, 0);
     g_scroll = MakeChild(L"BagelScroll", L"", 0, 0);
+    g_queuePanel = MakeChild(L"BagelQueue", L"", 0, 0);
+    ShowWindow(g_queuePanel, SW_HIDE);
 
     // tooltips for the symbol buttons
     HWND tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP,
@@ -3750,9 +4067,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {   // rounded frame around the search edit, with a magnifier glyph
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
-        RoundFill(dc, g_searchBox, kEditBg, GetFocus() == g_search ? kAccent : kEditBg, S(12));
-        RECT icon = { g_searchBox.left, g_searchBox.top, g_searchBox.left + S(34), g_searchBox.bottom };
-        DrawShapeIcon(dc, icon, ICON_SEARCH, kDim);
+        if (g_fullView) PaintFullView(dc);   // or, in the full view, the big cover, title and artist
+        else {
+            RoundFill(dc, g_searchBox, kEditBg, GetFocus() == g_search ? kAccent : kEditBg, S(12));
+            RECT icon = { g_searchBox.left, g_searchBox.top, g_searchBox.left + S(34), g_searchBox.bottom };
+            DrawShapeIcon(dc, icon, ICON_SEARCH, kDim);
+        }
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -3761,6 +4081,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (PtInRect(&g_searchBox, pt)) SetFocus(g_search);
         return 0;
     }
+    case WM_MOUSEWHEEL:   // reaches the main window (the focus in the full view): scroll the queue panel
+        if (g_fullView && IsWindowVisible(g_queuePanel)) SendMessageW(g_queuePanel, WM_MOUSEWHEEL, wp, lp);
+        return 0;
     case WM_GETMINMAXINFO:
         ((MINMAXINFO*)lp)->ptMinTrackSize = { S(560), S(340) };
         return 0;
@@ -3776,7 +4099,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SETCURSOR:
-        if ((HWND)wp == g_volIcon || ((HWND)wp == g_npCover && g_cur >= 0)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
+        if ((HWND)wp == g_volIcon || (((HWND)wp == g_npCover || (HWND)wp == g_nowPlaying) && g_cur >= 0)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
         break;
     case WM_DRAWITEM:
         if (((DRAWITEMSTRUCT*)lp)->CtlType == ODT_BUTTON) {
@@ -3800,7 +4123,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (((DRAWITEMSTRUCT*)lp)->hwndItem == g_nowPlaying) { DrawNowPlaying((DRAWITEMSTRUCT*)lp); return TRUE; }
         if (((DRAWITEMSTRUCT*)lp)->hwndItem == g_npCover) {   // playing song's cover (note placeholder when none)
             const DRAWITEMSTRUCT* di = (DRAWITEMSTRUCT*)lp;
-            if (g_cur >= 0) DrawCover(di->hDC, di->rcItem, (uint32_t)g_cur, true, S(8), kBg);
+            if (g_cur >= 0) DrawCover(di->hDC, di->rcItem, (uint32_t)g_cur, true, 0, kBg);
             else {   // nothing playing: a small white sad face with x eyes
                 FillSolid(di->hDC, di->rcItem, kBg);
                 Gdiplus::Graphics g(di->hDC);
@@ -3878,12 +4201,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_TAB_ALBUMS: SetLibTab(TAB_ALBUMS); break;
         case IDC_TAB_ARTISTS: SetLibTab(TAB_ARTISTS); break;
         case IDC_TAB_PLAYLISTS: SetLibTab(TAB_PLAYLISTS); break;
-        case IDC_MORE: ShowMoreMenu(); break;
-        case IDC_QUEUE: ShowQueueMenu(); break;
+        case IDC_MORE: ShowMoreMenu(); RefreshQueuePanel(); break;   // autoplay / loop change the panel
+        case IDC_QUEUE: ShowQueueMenu(); RefreshQueuePanel(); break;
         case IDC_RENAME:
             if (HIWORD(wp) == EN_KILLFOCUS) EndRename(true);   // clicking away keeps the new name
             break;
-        case IDC_BACK: SetLibTab(g_libTab); break;   // back to the tab it was opened from
+        case IDC_BACK:   // out of the full view, else back to the tab the page was opened from
+            if (g_fullView) SetFullView(false);
+            else SetLibTab(g_libTab);
+            break;
+        case IDC_NOWPLAYING:
+            if (HIWORD(wp) == STN_CLICKED) SetFullView(true);
+            break;
         case IDC_NPCOVER:
             if (HIWORD(wp) == STN_CLICKED) OpenCurrentAlbum();
             break;
@@ -3914,6 +4243,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case IDCANCEL:  // Esc clears the search, then steps back from an open album to the grid
             if (GetFocus() == g_renameEdit) EndRename(false);
+            else if (g_fullView) SetFullView(false);
             else if (GetWindowTextLengthW(g_search) > 0) SetWindowTextW(g_search, L"");
             else if (g_openKind != OPEN_NONE) SetLibTab(g_libTab);
             break;
@@ -3951,6 +4281,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_dragging = false;
                 if (dur > 0 && dur < 1e7) SeekTo(dur * pos / SEEK_RANGE);
                 UpdatePosition();
+                if (GetFocus() == g_seek) SetFocus(g_fullView ? hwnd : g_list);   // keys never land on the bar
             }
         }
         return 0;
@@ -4036,6 +4367,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_META:
         if ((LONG)wp == g_libGen) {
             InvalidateRect(g_list, nullptr, FALSE);
+            if (g_fullView) InvalidateRect(g_queuePanel, nullptr, FALSE);   // titles in the queue panel
             uint32_t done = (uint32_t)lp;
             if (g_cur >= 0 && (uint32_t)g_cur < done && (uint32_t)g_cur + 64 >= done) SetNowPlaying();   // its batch
             bool finished = done == g_lib->tracks.size();
@@ -4059,6 +4391,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_APP_THUMB: {
         ThumbResult* r = (ThumbResult*)lp;
+        if (r->key & kFullArtFlag) {   // the full view's big cover
+            if (r->gen == g_libGen && g_fullView && (int32_t)(r->key & ~kFullArtFlag) == g_fullArtTrack && !g_fullArt) {
+                g_fullArt = r->bmp;
+                r->bmp = nullptr;
+                InvalidateRect(hwnd, &g_fullCover, FALSE);
+            }
+            if (r->bmp) DeleteObject(r->bmp);
+            delete r;
+            return 0;
+        }
         Thumb* th = FindThumb(r->key);
         if (r->gen == g_libGen && th && !th->bmp && r->bmp) {
             th->bmp = r->bmp;
@@ -4067,7 +4409,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             r->bmp = nullptr;
             if (r->key & 1) { if (g_libraryMode) InvalidateRect(g_list, nullptr, FALSE); }
             else RedrawRow(ViewPosOf((int32_t)(r->key >> 1)));
-            if ((r->key & 1) && (int32_t)(r->key >> 1) == g_cur) InvalidateRect(g_npCover, nullptr, FALSE);
+            if ((r->key & 1) && (int32_t)(r->key >> 1) == g_cur) {
+                InvalidateRect(g_npCover, nullptr, FALSE);
+                if (g_fullView && !g_fullArt) InvalidateRect(hwnd, &g_fullCover, FALSE);   // stand-in until the big one comes
+            }
+            if (g_fullView) InvalidateRect(g_queuePanel, nullptr, FALSE);
             if (g_popWnd) InvalidateRect(g_popWnd, nullptr, FALSE);   // queue popup covers
         }
         if (r->bmp) DeleteObject(r->bmp);
@@ -4267,6 +4613,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     sc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     sc.lpszClassName = L"BagelScroll";
     RegisterClassExW(&sc);
+    sc.lpfnWndProc = QueueProc;
+    sc.lpszClassName = L"BagelQueue";
+    RegisterClassExW(&sc);
 
     WNDCLASSEXW pc = { sizeof(pc) };
     pc.style = CS_DROPSHADOW;
@@ -4320,7 +4669,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             bool ctrl = GetKeyState(VK_CONTROL) < 0;
             if (msg.wParam == VK_SPACE && focus != g_search && focus != g_renameEdit && !ctrl) { TogglePlay(); continue; }
             if (g_keyLocal && msg.wParam == g_keyLocal && focus != g_search && focus != g_renameEdit && !ctrl) { TogglePlay(); continue; }
-            if (ctrl && msg.wParam == 'F') { SetFocus(g_search); SendMessageW(g_search, EM_SETSEL, 0, -1); continue; }
+            if (ctrl && msg.wParam == 'F') {   // leaves the full view: the search box is hidden there
+                SetFullView(false);
+                SetFocus(g_search);
+                SendMessageW(g_search, EM_SETSEL, 0, -1);
+                continue;
+            }
+            // Left / Right skip 5 s wherever the focus is (not while typing), so the seek bar never takes them
+            if ((msg.wParam == VK_LEFT || msg.wParam == VK_RIGHT) && focus != g_search && focus != g_renameEdit && !ctrl &&
+                g_engine && g_loaded) { SeekBy(msg.wParam == VK_LEFT ? -5 : 5); continue; }
         }
         if (IsDialogMessageW(hwnd, &msg)) continue;
         TranslateMessage(&msg);
