@@ -1198,11 +1198,11 @@ static void SetNowPlaying() {
     InvalidateRect(g_nowPlaying, nullptr, FALSE);
     InvalidateRect(g_npCover, nullptr, FALSE);
     if (g_fullView) { InvalidateRect(g_hwnd, &g_fullArea, FALSE); RefreshQueuePanel(); }
-    // window title: Bagel: Playing "Title" by Artist (the artist tag only; no "by" without one)
+    // window title: Bagel - Playing "Title" by Artist (the artist tag only; no "by" without one)
     const Meta* meta = g_cur >= 0 ? MetaOf((uint32_t)g_cur) : nullptr;
     const wchar_t* artist = meta && *meta->artist ? meta->artist : L"";
-    if (title[0] && artist[0]) swprintf(buf, 600, L"%s: Playing \"%s\" by %s", kAppName, title, artist);
-    else if (title[0]) swprintf(buf, 600, L"%s: Playing \"%s\"", kAppName, title);
+    if (title[0] && artist[0]) swprintf(buf, 600, L"%s - Playing \"%s\" by %s", kAppName, title, artist);
+    else if (title[0]) swprintf(buf, 600, L"%s - Playing \"%s\"", kAppName, title);
     SetWindowTextW(g_hwnd, title[0] ? buf : L"Bagel Player");   // nothing loaded
 }
 
