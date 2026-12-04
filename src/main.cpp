@@ -1198,8 +1198,12 @@ static void SetNowPlaying() {
     InvalidateRect(g_nowPlaying, nullptr, FALSE);
     InvalidateRect(g_npCover, nullptr, FALSE);
     if (g_fullView) { InvalidateRect(g_hwnd, &g_fullArea, FALSE); RefreshQueuePanel(); }
-    if (title[0]) swprintf(buf, 600, L"Playing \"%s\" - %s", title, kAppName);   // window title
-    SetWindowTextW(g_hwnd, title[0] ? buf : kAppName);
+    // window title: Bagel: Playing "Title" by Artist (the artist tag only; no "by" without one)
+    const Meta* meta = g_cur >= 0 ? MetaOf((uint32_t)g_cur) : nullptr;
+    const wchar_t* artist = meta && *meta->artist ? meta->artist : L"";
+    if (title[0] && artist[0]) swprintf(buf, 600, L"%s: Playing \"%s\" by %s", kAppName, title, artist);
+    else if (title[0]) swprintf(buf, 600, L"%s: Playing \"%s\"", kAppName, title);
+    SetWindowTextW(g_hwnd, title[0] ? buf : L"Bagel Player");   // nothing loaded
 }
 
 // Global media keys are claimed only while a track is loaded, so an idle Bagel
@@ -4669,7 +4673,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     RegisterClassExW(&wc);
 
     UINT sysDpi = GetDpiForSystem();
-    HWND hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, kAppName, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+    HWND hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"Bagel Player", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                                 CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(960, sysDpi, 96), MulDiv(640, sysDpi, 96),
                                 nullptr, nullptr, inst, nullptr);
     if (!hwnd) return 1;
